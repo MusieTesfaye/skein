@@ -1,0 +1,16 @@
+import "geo/geo.skein";
+use Geo\helper; // error: the function `Geo\helper()` is private to `Geo`
+use Geo\area;
+use Geo\nothing; // error: there is no `Geo\nothing`
+use Geo\point as area; // error: `area` is something else here already
+use Geo\point as own; // error: `own` is something else here already
+function own() {}
+function main() {
+    Geo\helper(); // error: the function `Geo\helper()` is private to `Geo`
+    spawn Geo\helper();
+    $s = new Geo\Secret(1); // error: the type `Geo\Secret` is private to `Geo`
+    echo Geo\KEY; // error: the constant `Geo\KEY` is private to `Geo`
+    point(); // error: write `Geo\point`, or put `use Geo\point;`
+    Geo\areas(); // error: there is no function `Geo\areas()`
+    Geometry\area(); // error: there is no function `Geometry\area()` here: write `Geo\area`
+}

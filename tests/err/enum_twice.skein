@@ -1,0 +1,1 @@
+enum Z { case A; function f() {} function f() {} } function main() {} // error: `Z` has two methods named `f`

@@ -1,0 +1,30 @@
+struct Point { int $x; int $y; }
+function twice(int $x): int { return $x * 2; }
+function main() {
+    $add = 10;
+    $f = fn(int $x) => $x + $add;
+    echo $f(5), " ", implode(",", array_map(fn($x) => "<" . $x . ">", [1, 2, 3])), "\n";
+    echo array_reduce(array_filter(range(1, 10), fn($x) => $x % 2 == 0), fn($a, $b) => $a + $b, 0), "\n";
+    $g = twice(...);
+    echo $g(21), "\n";
+    foreach (sort([5, 3, 9, 1]) as $v) { echo $v, " "; }
+    foreach (sort_by(["ccc", "a", "bb"], fn($s) => strlen($s)) as $v) { echo $v, " "; }
+    echo "\n";
+    echo new Point(x: 1, y: 2) == new Point(1, 2), " ", trim("  hey "), "|\n";
+    // Names that mean something in C, and a `try` without a variable for its value.
+    $case = 1; $int = 2; $rc = 3; $vt = 4;
+    echo implode(",", array_map(fn($x) => "{$x + $case * $int * $rc * $vt}", [1, 2])), " ", tried(true), tried(false), "\n";
+}
+struct Door { function open(bool $ok): ?int { return $ok ? 1 : null; } }
+function tried(bool $ok): string { return opened_door($ok) == null ? "shut" : "open "; }
+function opened_door(bool $ok): ?bool {
+    $d = new Door();
+    try $d->open($ok);
+    return true;
+}
+// out: 15 <1>,<2>,<3>
+// out: 30
+// out: 42
+// out: 1 3 5 9 a bb ccc 
+// out: true hey|
+// out: 25,26 open shut

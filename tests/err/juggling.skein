@@ -1,0 +1,1 @@
+function main() { if ("1" == 1) {} } // error: string and int are never equal

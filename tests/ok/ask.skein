@@ -1,0 +1,46 @@
+enum Msg { case Add(int $n); case Get(Reply<int> $to); case Slow(Reply<int> $to); case Die; case Run(fn(int): int $f); }
+function counter(int $n) receives Msg {
+    while (true) {
+        receive {
+            Add($k) => { $n += $k; }
+            Get($to) => { reply($to, $n); }
+            Slow($to) => { sleep_ms(80); reply($to, -1); }
+            Die => { panic("told to"); }
+            Run($f) => { $n = $f($n); }
+        }
+    }
+}
+enum Down { case Gone(string $who); }
+function child() { sleep_ms(100000); }
+function linked() { link(spawn crasher()); sleep_ms(100000); }
+function crasher() { sleep_ms(10); panic("boom"); }
+function sink(Pid<Down> $back) receives Msg max 10 {
+    $sum = 0;
+    for ($i = 0; $i < 1000; $i++) { receive { Add($n) => { $sum += $n; } Get($t) => {} Slow($t) => {} Die => {} Run($f) => {} } }
+    send($back, Down::Gone("sum $sum"));
+}
+function main() receives Down {
+    $c = spawn counter(5);
+    send($c, Msg::Add(3));
+    $k = 100;
+    send($c, Msg::Run(fn($n) => $n * $k));
+    echo ask($c, fn($r) => Msg::Get($r)) ?? -9, "\n";
+    echo ask($c, fn($r) => Msg::Slow($r), 20) ?? -9, "\n";
+    echo ask($c, fn($r) => Msg::Get($r)) ?? -9, "\n";
+    $x = spawn child();
+    monitor($x, Down::Gone("killed"));
+    kill($x);
+    receive { Gone($w) => { echo $w, "\n"; } }
+    $l = spawn linked();
+    monitor($l, Down::Gone("linked"));
+    receive { Gone($w) => { echo $w, "\n"; } }
+    $s = spawn sink(self());
+    for ($i = 0; $i < 1000; $i++) { send($s, Msg::Add($i)); }
+    receive { Gone($w) => { echo $w, "\n"; } }
+}
+// out: 800
+// out: -9
+// out: 800
+// out: killed
+// out: linked
+// out: sum 499500

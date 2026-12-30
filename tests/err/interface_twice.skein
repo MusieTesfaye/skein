@@ -1,0 +1,4 @@
+interface Shape { function area(): float; function name(): string { return "?"; } }
+interface P { function name(): string { return "p"; } }
+struct Z implements Shape, P { int $x; function area(): float { return 1.0; } } // error: gets a method `name()` from more than one interface
+function main() {}

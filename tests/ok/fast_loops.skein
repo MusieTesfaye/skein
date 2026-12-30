@@ -1,0 +1,50 @@
+// Loops that are compiled twice: the fast version must do the same as the careful one, also where it has to stop.
+struct Dot { i32 $x; i32 $y; }
+struct Big { int $a; string $name; }
+function sum(array<i32> $l): int { $n = 0; foreach ($l as $x) { $n += $x; } return $n; }
+function near_end(): int { $n = 9223372036854775000; for ($i = 0; $i < 5000; $i++) { $n += 1; } return $n; }
+function near_start(int $k): int { $n = -9223372036854775000; for ($i = 0; $i < $k; $i++) { $n -= 1; } return $n; }
+function past(array<int> $l, int $to): int { $s = 0; for ($i = 0; $i < $to; $i++) { $s += $l[$i]; } return $s; }
+function before(array<int> $l): int { $s = 0; for ($i = 0; $i < 3000; $i++) { $s = $s + $l[$i - 1]; } return $s; }
+function count_to_end(int $from): int { $n = 0; for ($i = $from; $i <= 9223372036854775807; $i++) { $n++; } return $n; }
+function by_nothing(int $by): int { $n = 0; for ($i = 0; $i < 10; $i += $by) { $n++; if ($n > 2000) { return -1; } } return $n; }
+function find(array<u8> $l, int $what): int { for ($i = 0; $i < count($l); $i++) { if ($l[$i] == $what) { return $i; } } return -1; }
+function tell(string $what, Pid<string> $to) { try_all($what); send($to, "done"); }
+function try_all(string $what) {
+    $l = range(0, 2999);
+    if ($what == "end") { near_end(); } if ($what == "start") { near_start(3000); } if ($what == "past") { past($l, 3001); }
+    if ($what == "before") { before($l); } if ($what == "count") { count_to_end(9223372036854775000); } if ($what == "row") { $g = [$l, [1]]; $s = 0; for ($k = 0; $k < 2000; $k++) { $s += $g[1][$k]; } }
+}
+function main() receives string {
+    array<i32> $small = array_map(fn($i): i32 { return $i * 3 - 4000; }, range(0, 4999)); echo sum($small), " ", near_start(100), " ", past(range(0, 2999), 3000), "\n";
+    foreach (["end", "start", "past", "before", "count", "row"] as $w) { $p = spawn tell($w, self()); monitor($p, $w); receive { $m => { echo $m, " "; } } } echo "\n";
+    echo by_nothing(1), by_nothing(3), " ", by_nothing(0), " ", by_nothing(-1), "\n";
+    array<u8> $b = []; for ($i = 0; $i < 5000; $i++) { $b[] = $i % 251; } $c = $b; for ($i = 0; $i < count($b); $i++) { $b[$i] = $b[$i] ^ 90; } for ($i = 0; $i < count($b); $i += 7) { $b[$i] = 9; }
+    echo $b[0], " ", $b[1], " ", $b[4999], " ", $c[1], " ", array_sum($b), " ", array_sum($c), " ", find($c, 250), " ", find($c, 251), "\n";
+    $l = range(0, 4999); for ($i = 1; $i < count($l) - 1; $i++) { $l[$i] = $l[$i - 1] + $l[$i + 1] - $l[$i]; } echo $l[4998], " ", $l[2500], "\n";
+    $odd = 0; $even = 0; $last = 0; for ($i = 0; $i <= 4000; $i++) { if ($i % 2 == 0) { $even++; continue; } if ($i == 3999) { break; } $odd++; $last = $i; } echo $odd, " ", $even, " ", $last, "\n";
+    array<array<int>> $g = []; for ($i = 0; $i < 40; $i++) { $g[] = range($i, $i + 1999); } $t = 0; for ($i = 0; $i < 40; $i++) { for ($k = 0; $k < 2000; $k++) { $t += $g[$i][$k] % 10; } } echo $t, "\n";
+    array<Dot> $d = []; for ($i = 0; $i < 3000; $i++) { $d[] = new Dot($i, -$i); } for ($i = 0; $i < 3000; $i++) { $d[$i]->x += $d[$i]->y; } $t = 0; foreach ($d as $i => $p) { $t += $p->x - $p->y + ($i & 1); } echo $t, "\n";
+    $n = [new Big(1, "a"), new Big(2, "b")]; for ($i = 0; $i < 2; $i++) { $n[$i]->a += 10; $n[$i]->name = $n[1]->name; } $copy = $n; for ($i = 0; $i < count($n); $i++) { $n[$i]->a = 0; } echo $copy[1]->a, $n[0]->name, $n[1]->a, "\n";
+    $text = str_repeat("ab, c", 700); $w = 0; array<string> $chars = []; for ($i = 0; $i < strlen($text); $i++) { if ($text[$i] == " ") { $w++; } if ($i % 1500 == 0) { $chars[] = $text[$i]; } } echo $w, " ", implode("", $chars), "\n";
+    $s = 0; for ($i = -1500; $i < 1500; $i++) { $s += $i; } $e = 0; for ($i = 5; $i < 5; $i++) { $e++; } for ($i = 10; 13 > $i; $i++) { $e++; } echo $s, " ", $e, "\n";
+    $x = 0; $y = 1; for ($i = 0; $i < 3000; $i++) { $x += 1; if ($x > 7) { $x = 0; $y++; } } echo $x, " ", $y, "\n";
+    $m = range(0, 9); $sub = 0; foreach ($m as $k => $v) { $m[$k] = $v * 2; if ($k + 1 < count($m)) { $sub += $m[$k + 1]; } } echo array_sum($m), " ", $sub, "\n";
+    $all = [range(0, 2999), range(5, 3004)]; $one = $all[1]; for ($i = 0; $i < 3000; $i++) { $all[1][$i] = $all[0][$i] + 1; } echo $one[2999], " ", $all[1][2999], "\n";
+    $near = 9223372036854775806; $c2 = 0; for ($i = $near; $i < 9223372036854775807; $i++) { $c2++; } echo $c2, "\n";
+}
+// out: 17492500 -9223372036854775100 4498500
+// out: end start past before count row 
+// out: 104 -1 -1
+// out: 9 91 188 1 548818 622690 250 -1
+// out: 4998 2500
+// out: 1999 2000 3997
+// out: 360000
+// out: 4500000
+// out: 12b0
+// out: 700 aaa
+// out: -1500 3
+// out: 0 376
+// out: 90 45
+// out: 3004 3000
+// out: 1

@@ -1,0 +1,56 @@
+// The system, and the names of files.
+import "lexer.skein";
+
+extern "os.c" {
+    function os_error(): string;
+    function os_real(string $path): ?string;
+    function os_stat(string $path, bool $follow, i32 $what): i64;
+    function os_user(): i64;
+    function os_pid(): i64;
+    function os_make_dir(string $path): bool;
+    function os_touch(string $path): bool;
+    function os_can_run(string $path): bool;
+    function os_open(string $path): i32;
+    function os_env(string $name, ?string $value);
+    function os_arg(string $arg);
+    function os_exec(string $path);
+    function os_run(string $path): i32;
+}
+const VERSION = "0.5.0";
+// What `os_stat` can tell. It gives -1 if there is no such file.
+const IS_DIR = 0;
+const IS_FILE = 1;
+const OWNER = 2;
+const MODE = 3;
+const SIZE = 4;
+const CHANGED = 5;
+const CHANGED_NS = 6;
+
+function cannot(string $msg) {
+    error_log("error: $msg");
+    exit(2);
+}
+function there(string $path): bool { return os_stat($path, true, IS_DIR) >= 0; }
+function join_path(string $dir, string $name): string {
+    if ($dir == "" || str_starts_with($name, "/")) { return $name; }
+    return str_ends_with($dir, "/") ? $dir . $name : "$dir/$name";
+}
+// Where the name of the file starts.
+function name_at(string $path): int {
+    $i = strlen($path);
+    while ($i > 0) {
+        if (ord($path, $i - 1) == 47) { return $i; }
+        $i--;
+    }
+    return 0;
+}
+function base_name(string $path): string { return substr($path, name_at($path), strlen($path)); }
+function parent(string $path): string {
+    $i = name_at($path);
+    return $i > 1 ? substr($path, 0, $i - 1) : substr($path, 0, $i);
+}
+// The name without what comes after the last dot.
+function stem(string $name): string {
+    for ($i = strlen($name) - 1; $i > 0; $i--) { if (ord($name, $i) == 46) { return substr($name, 0, $i); } }
+    return $name;
+}

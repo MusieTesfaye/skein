@@ -1,0 +1,1 @@
+enum E { case A; case B; case C; } function main() { match (E::A) { A => {} } } // error: not handled: B, C

@@ -1,0 +1,1 @@
+function f<T>(T $a) { } function main() { $x = 1; f(&$x); } // error: cannot tell what `T` is here

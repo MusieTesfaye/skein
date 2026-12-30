@@ -1,0 +1,1 @@
+function main() { $a = [1, 2]; echo $a[2]; } // crash: index 2 is outside an array of 2

@@ -1,0 +1,22 @@
+{
+  "name": "skein",
+  "displayName": "Skein",
+  "description": "Colors, mistakes and formatting for Skein programs",
+  "version": "0.5.0",
+  "publisher": "local",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:skein"],
+  "contributes": {
+    "languages": [{ "id": "skein", "extensions": [".skein"], "configuration": "./language-configuration.json" }],
+    "grammars": [{ "language": "skein", "scopeName": "source.skein", "path": "./syntaxes/skein.tmLanguage.json" }],
+    "configuration": {
+      "title": "Skein",
+      "properties": {
+        "skein.path": { "type": "string", "default": "skein", "scope": "machine", "description": "The compiler to run." }
+      }
+    }
+  },
+  "capabilities": { "untrustedWorkspaces": { "supported": true } }
+}

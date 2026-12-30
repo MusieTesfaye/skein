@@ -1,0 +1,3 @@
+import "more.skein";
+const BASE = 7;
+function plus(int $x): int { return more($x) + BASE; }

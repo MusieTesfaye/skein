@@ -1,0 +1,1 @@
+function main() { u64 $x = 1; $x -= 2; } // crash: integer overflow: a u64 is never below 0

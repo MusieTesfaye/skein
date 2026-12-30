@@ -1,0 +1,55 @@
+// Numbers and strings are sorted by the runtime. The result has to be the same as from comparing them one by one.
+function check<T>(string $what, array<T> $a) {
+    if (sort($a) != sort_compared($a)) { panic("wrong: " . $what); }
+}
+function main() {
+    $x = 7;
+    for ($n = 0; $n < 400; $n++) {
+        array<int> $a = []; array<float> $f = []; array<string> $s = []; array<int> $m = [];
+        for ($i = 0; $i < $n; $i++) {
+            $x = ($x * 1103515245 + 12345) % 2147483648;
+            $a[] = ($x - 1000000000) * ($x % 3 == 0 ? 4000000000 : 1);
+            $m[] = $x % 5 - 2;
+            $f[] = ($x - 1000000000) / 7.0 + 0.5;
+            $s[] = str_repeat("ab\0", $x % 5) . ($x % 50);
+        }
+        check("ints", $a); check("few", $m); check("floats", $f); check("strings", $s);
+        check("sorted", sort($a)); check("back", array_reverse(sort($a)));
+    }
+    echo implode(",", sort(["b", "", "a!", "a", "abcdefgh", "abcdefghi", "abcdefg"])), " ok\n";
+    in_place();
+    maps();
+}
+// `$a = sort($a)` needs no copy, but must not be seen by others that have the array.
+function order(array<string> &$l) { $l = sort($l); }
+function in_place() {
+    array<int> $a = []; array<string> $s = []; $x = 1;
+    for ($i = 0; $i < 70000; $i++) { $x = ($x * 1103515245 + 12345) % 2147483648; $a[] = $x - 1000000000; if ($i < 3000) { $s[] = "s$x"; } }
+    $b = $a; $first = $a[0];
+    $a = sort($a); echo $b[0] == $first ? "kept" : "changed", " ";
+    $b = sort($b); $b = sort($b); echo $a == $b ? "same" : "other", " ", $b[0] < $b[1] ? "sorted" : "not", "\n";
+    $t = $s; order(&$s); order(&$s); echo $s == sort_compared($t) ? "same" : "other", " ", $t[0], "\n";
+    $f = [2.5, -1.0, 0.5]; $see = fn() => "{$f[0]} {$f[1]} {$f[2]}"; $f = sort($f); echo $see(), " {$f[0]} {$f[1]} {$f[2]}", "\n";
+    $l = [3, 1, 2]; foreach ($l as $v) { $l = sort($l); echo $v, $l[0]; } for ($i = 0; $i < 3; $i++) { $l[$i] = 9 - $l[$i]; $l = sort($l); } echo $l[0], $l[1], $l[2], "\n";
+    array<int> $none = []; $none = sort($none); echo count($none), "\n";
+    $by = sort_by(array_map(fn($i) => "k" . $i % 5, range(0, 2999)), fn($k) => $k . "longer than eight"); echo $by[0], $by[2999], count($by), "\n";
+}
+// Maps keep their order while they grow and lose entries.
+function maps() {
+    array<int, int> $m = []; array<string, string> $n = [];
+    for ($i = 0; $i < 300000; $i++) { $m[$i * 7] = $i; if ($i % 3 == 0) { unset($m[$i * 7]); } if ($i < 5000) { $n["k$i"] = "v$i"; if ($i % 4 != 0) { unset($n["k$i"]); } } }
+    $last = -1; $sum = 0; $fine = true;
+    foreach ($m as $k => $v) { if ($k != $v * 7 || $v <= $last || $v % 3 == 0) { $fine = false; } $last = $v; $sum += $v; }
+    echo $fine ? "in order" : "wrong", " ", count($m), " ", $sum, "\n";
+    foreach ($n as $k => $v) { if ("k" . substr($v, 1, 9) != $k || $n[$k] != $v) { $fine = false; } }
+    $copy = $n; for ($i = 0; $i < 20000; $i++) { $copy["c$i"] = "x"; } echo $fine ? "found" : "lost", " ", count($n), " ", count($copy), " ", $n["k4996"], isset($n["c1"]) ? "!" : "", "\n";
+}
+// out: ,a,a!,abcdefg,abcdefgh,abcdefghi,b ok
+// out: kept same sorted
+// out: same s1103527590
+// out: 2.5 -1 0.5 -1 0.5 2.5
+// out: 311121126
+// out: 0
+// out: k0k43000
+// out: in order 200000 30000000000
+// out: found 1250 21250 v4996

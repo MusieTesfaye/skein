@@ -1,0 +1,10 @@
+// 100,000 processes alive at once, in a ring that a message goes around.
+function relay(Pid<int> $next) receives int { receive { $n => send($next, $n + 1) } }
+function main() receives int {
+    $start = time_ms();
+    $pid = self();
+    for ($i = 0; $i < 100000; $i++) { $pid = spawn relay($pid); }
+    $mid = time_ms();
+    send($pid, 0);
+    receive { $n => { echo "$n hops, spawn ", $mid - $start, " ms, ring ", time_ms() - $mid, " ms\n"; } }
+}

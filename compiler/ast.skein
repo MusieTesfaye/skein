@@ -1,0 +1,728 @@
+// The syntax tree.
+import "lexer.skein";
+
+enum Ty {
+    case Int; case Float;
+    // `u8` to `u64` and `i8` to `i32`: the bits, and whether it can be negative.
+    case Num(int $bits, bool $sign);
+    case F32; case Bool; case Str; case Void;
+    // The type of `null` on its own.
+    case Null;
+    // The type of an expression that does not return, such as `panic()`.
+    case Never;
+    case Arr(Ty $t);
+    case Map(Ty $k, Ty $v);
+    case Opt(Ty $t);
+    case Pid(Ty $t);
+    // A struct or an enum with its type arguments, or a type parameter.
+    case Named(string $name, array<Ty> $args);
+    case Fn(array<Ty> $params, Ty $ret);
+    // `T &$x`, only as the type of a parameter: the variable of the caller, which gets what is put into it.
+    case Ref(Ty $t);
+}
+struct Param { Ty $ty; string $name; }
+
+struct Expr { Ex $kind; int $pos; }
+enum Piece { case Lit(string $s); case Code(Expr $e); }
+struct Pair { Expr $key; Expr $value; }
+struct Given { ?string $name; Expr $value; }
+enum Ex {
+    case Int(int $v);
+    // Too large for an `int`, so it is a `u64`.
+    case Big(u64 $v);
+    case Float(float $v);
+    case Bool(bool $v);
+    case Null;
+    case Str(array<Piece> $parts);
+    case Var(string $name);
+    // `&$x`, only as an argument for such a parameter.
+    case Mut(string $name);
+    case List(array<Expr> $items);
+    case Map(array<Pair> $items);
+    case New(string $name, array<Given> $args);
+    case Case(string $of, string $name, array<Expr> $args);
+    case Call(string $name, array<Expr> $args);
+    case Method(Expr $on, string $name, array<Expr> $args);
+    // `a?->b`: if the first is not null, it gets this name in the second, which is everything that follows.
+    case Safe(Expr $a, string $name, Expr $rest);
+    // `name: value`, only as an argument.
+    case Named(string $name, Expr $value);
+    case Field(Expr $on, string $name);
+    case Index(Expr $on, Expr $index);
+    case With(Expr $on, array<Given> $fields);
+    case Bin(string $op, Expr $a, Expr $b);
+    case Not(Expr $e);
+    case Flip(Expr $e);
+    case Neg(Expr $e);
+    case Cond(Expr $if, Expr $a, Expr $b);
+    case Match(Expr $on, array<Arm> $arms);
+    case Receive(array<Arm> $arms, ?After $after);
+    case Spawn(string $name, array<Expr> $args);
+    case Const(string $name);
+    case Lambda(Lambda $l);
+    // A call of a value.
+    case Apply(Expr $f, array<Expr> $args);
+    // `name(...)`: a function as a value.
+    case Ref(string $name);
+    case Try(Expr $e);
+}
+struct After { Expr $ms; Body $body; }
+struct LambdaParam { ?Ty $ty; string $name; }
+struct Lambda { array<LambdaParam> $params; ?Ty $ret; Body $body; }
+enum Pat {
+    case Any;
+    case Value(Expr $e);
+    // `Shape::Circle($r)` or `Circle($r)`. A name that is null stands for `_`.
+    // The last is the constant that a name on its own can be as well.
+    case Case(?string $of, string $name, array<?string> $names, ?string $constant);
+    case Bind(?Ty $ty, string $name);
+}
+enum Body { case One(Expr $e); case Block(array<Stmt> $all); }
+struct Arm { array<Pat> $pats; Body $body; int $pos; }
+struct Stmt { St $kind; int $pos; }
+// One of the places in `[$a, "key" => $b[0], [$c]] = ...`, with its key.
+struct Target { ?Expr $key; To $to; int $pos; }
+enum To { case Skip; case Place(Expr $e); case Parts(array<Target> $all); }
+enum St {
+    case Do(Expr $e);
+    case Echo(array<Expr> $all);
+    // `$x = e`, or `int $x = e` with a type.
+    case Let(?Ty $ty, string $name, Expr $e);
+    // An assignment to a place, with an operator for `+=` and the like, or "".
+    case Set(Expr $place, string $op, Expr $e);
+    // `[$a, $b] = e`
+    case Unpack(array<Target> $targets, Expr $e);
+    // `$list[] = e`
+    case Push(Expr $place, Expr $e);
+    case Unset(Expr $e);
+    case If(Expr $if, array<Stmt> $then, array<Stmt> $other);
+    // Condition, body and step. `for` is this inside a block.
+    case Loop(Expr $if, array<Stmt> $body, array<Stmt> $step);
+    case Foreach(Expr $e, ?string $key, string $value, array<Stmt> $body);
+    case Block(array<Stmt> $all);
+    case Return(?Expr $e);
+    case Break;
+    case Continue;
+}
+
+struct Func {
+    string $name;
+    bool $private;
+    array<string> $generics;
+    // For each of them the interfaces that it has to have.
+    array<array<Ty>> $bounds;
+    array<Param> $params;
+    // Of the last parameters.
+    array<Expr> $defaults;
+    Ty $ret;
+    ?Ty $receives;
+    // How many messages may wait before a sender has to.
+    ?int $max;
+    // `static`: called with the name of the type, and without a value.
+    bool $fixed;
+    // Without a body, in an interface.
+    bool $open;
+    array<Stmt> $body;
+    // Set for a function that is written in C.
+    ?InC $c;
+    // `export`: C can call it.
+    bool $export;
+    int $pos;
+}
+// A function in C: its name there, and what it takes and returns.
+struct InC {
+    string $symbol;
+    array<CTy> $params;
+    CTy $ret;
+    // What the parameters that are functions take and return.
+    array<CCall> $calls;
+}
+struct CCall { array<CTy> $params; CTy $ret; }
+enum CTy {
+    case Void; case Bool;
+    // The number of bits, and whether it has a sign.
+    case Int(int $bits, bool $sign);
+    case Float(int $bits);
+    // Ends with a zero.
+    case Str;
+    // A pointer to a string of which C has to get the length in another way.
+    case Bytes;
+    // A type that was declared in `extern`.
+    case Ptr;
+    // A function, which C can call for as long as the call takes. The number is its place in the calls.
+    case Fn(int $i);
+}
+// `extern "sqlite3", "more.c" { ... }`
+struct Extern { array<string> $from; int $pos; }
+// Where the C code comes from that a program uses.
+struct Links {
+    array<string> $libs;
+    array<string> $files;
+    // For a library: what other programs in C include. Empty if there is nothing that they can call.
+    string $header;
+    // Whether there is a `main()` to start with.
+    bool $main;
+    // Whether it never starts a process, so that only large stacks are needed.
+    bool $alone;
+}
+struct Struct {
+    string $name;
+    array<string> $generics;
+    array<array<Ty>> $bounds;
+    array<Ty> $implements;
+    // Only the standard library can make one or change its fields.
+    bool $sealed;
+    array<Param> $fields;
+    // The fields that only the same namespace can use.
+    array<string> $hidden;
+    bool $private;
+    array<Func> $methods;
+    // A pointer that came from C, and what C function frees it, or "".
+    ?string $handle;
+    int $pos;
+}
+struct Case { string $name; array<Param> $fields; }
+struct Enum {
+    string $name;
+    bool $private;
+    array<string> $generics;
+    array<array<Ty>> $bounds;
+    array<Case> $cases;
+    array<Ty> $implements;
+    array<Func> $methods;
+    int $pos;
+}
+struct Interface {
+    string $name;
+    bool $private;
+    array<string> $generics;
+    array<array<Ty>> $bounds;
+    array<Ty> $extends;
+    array<Func> $methods;
+    int $pos;
+}
+struct Const { string $name; bool $private; Expr $value; int $pos; }
+struct Use { string $path; string $name; int $pos; }
+// A file, and what it says about names.
+struct Unit {
+    int $start;
+    // Empty if there is none.
+    string $ns;
+    int $ns_pos;
+    // `use Geo\Circle as Round;`: the path, the name here, and the position.
+    array<Use> $uses;
+    // The package that it is from, `std`, or nothing for the program itself.
+    string $origin;
+}
+// With `with extern`, the package may use C.
+struct Import { string $name; int $pos; bool $c; }
+// `test "what" { ... }`: what it says, and the name of the function that it became.
+struct Test { string $what; string $name; int $pos; }
+struct Program {
+    array<Func> $funcs;
+    array<Struct> $structs;
+    array<Enum> $enums;
+    array<Interface> $interfaces;
+    array<Const> $consts;
+    array<Unit> $units;
+    // The full name of the function that it starts with.
+    string $main;
+    // Files to read as well, and where they were asked for.
+    array<Import> $imports;
+    array<Extern> $externs;
+    array<Test> $tests;
+}
+
+function subst(Ty $t, array<string, Ty> $m): Ty {
+    match ($t) {
+        Named($n, $a) => {
+            if (count($a) == 0) { return $m[$n] ?? $t; }
+            if ($n == "__Wide") {
+                // What the sum of such numbers is.
+                $s = subst($a[0], $m);
+                return match ($s) {
+                    Num($bits, $sign) => $bits < 64 ? Ty::Int : $s,
+                    F32 => Ty::Float,
+                    Named($x, $y) => Ty::Named($n, [$s]), // not known yet
+                    default => $s,
+                };
+            }
+            return Ty::Named($n, array_map(fn($t) => subst($t, $m), $a));
+        }
+        Arr($t) => return Ty::Arr(subst($t, $m)),
+        Map($k, $v) => return Ty::Map(subst($k, $m), subst($v, $m)),
+        Opt($t) => {
+            $s = subst($t, $m);
+            return match ($s) { Opt($x) => $s, default => Ty::Opt($s) };
+        }
+        Ty::Pid($t) => return Ty::Pid(subst($t, $m)),
+        Ref($t) => return Ty::Ref(subst($t, $m)),
+        Fn($p, $r) => return Ty::Fn(array_map(fn($t) => subst($t, $m), $p), subst($r, $m)),
+        default => return $t,
+    }
+}
+// Whether one of these names is in it.
+function mentions(Ty $t, array<string> $names): bool {
+    return match ($t) {
+        Named($n, $a) => in_array($n, $names) || array_any($a, fn($t) => mentions($t, $names)),
+        Arr($t) => mentions($t, $names),
+        Opt($t) => mentions($t, $names),
+        Ty::Pid($t) => mentions($t, $names),
+        Ref($t) => mentions($t, $names),
+        Map($k, $v) => mentions($k, $names) || mentions($v, $names),
+        Fn($p, $r) => array_any($p, fn($t) => mentions($t, $names)) || mentions($r, $names),
+        default => false,
+    };
+}
+function opt_ty(?Ty $t, fn(Ty): Ty $f): ?Ty { if ($t == null) { return null; } return $f($t); }
+
+// ---- Going through code ----
+
+const FUNC = 0;
+const TYPE = 1;
+const CONST = 2;
+
+enum Node {
+    case Type(Ty $t, int $pos);
+    // The name of a declaration, and which kind.
+    case Name(int $kind, string $name, int $pos);
+    // The same in a pattern, where it can be a case.
+    case Maybe(string $name);
+    case Var(string $name);
+    // A use of a variable that was reported already, in which it only is an array that something is read from or put into.
+    case Base(string $name);
+    // An array that gets another item.
+    case Grow(string $name);
+    // A name that gets a new variable, and one that is used in a function inside of this code.
+    case Bind(string $name);
+    case Inner(string $name);
+    // `$a[$i][...]`: the names in it, which are reported as well.
+    case Row(string $a, string $i);
+}
+
+// Every type that is written in the code, and every use of a variable.
+function visit_all(array<Stmt> $all, array<Node> &$out) {
+    foreach ($all as $s) {
+        match ($s->kind) {
+            Do($e) => { visit($e, &$out); }
+            Unset($e) => { visit($e, &$out); }
+            Echo($v) => { visit_each($v, &$out); }
+            Let($t, $n, $e) => {
+                if ($t != null) { $out[] = Node::Type($t, $s->pos); }
+                $out[] = Node::Var($n);
+                visit($e, &$out);
+            }
+            Set($a, $op, $b) => { visit($a, &$out); visit($b, &$out); }
+            Unpack($t, $e) => { visit($e, &$out); visit_targets($t, &$out); }
+            Push($a, $b) => {
+                visit($a, &$out);
+                $n = var_of($a);
+                if ($n != null) { $out[] = Node::Base($n); $out[] = Node::Grow($n); }
+                visit($b, &$out);
+            }
+            If($c, $a, $b) => { visit($c, &$out); visit_all($a, &$out); visit_all($b, &$out); }
+            Loop($c, $a, $b) => { visit($c, &$out); visit_all($a, &$out); visit_all($b, &$out); }
+            Foreach($e, $k, $v, $b) => {
+                visit($e, &$out);
+                if ($k != null) { $out[] = Node::Bind($k); }
+                $out[] = Node::Bind($v);
+                visit_all($b, &$out);
+            }
+            Block($b) => { visit_all($b, &$out); }
+            Return($e) => { if ($e != null) { visit($e, &$out); } }
+            Break => {}
+            Continue => {}
+        }
+    }
+}
+function visit_targets(array<Target> $all, array<Node> &$out) {
+    foreach ($all as $t) {
+        $key = $t->key;
+        if ($key != null) { visit($key, &$out); }
+        match ($t->to) {
+            Skip => {}
+            Place($e) => { visit($e, &$out); }
+            Parts($v) => { visit_targets($v, &$out); }
+        }
+    }
+}
+function visit_body(Body $b, array<Node> &$out) {
+    match ($b) {
+        One($e) => { visit($e, &$out); }
+        Block($b) => { visit_all($b, &$out); }
+    }
+}
+function visit_each(array<Expr> $all, array<Node> &$out) { foreach ($all as $e) { visit($e, &$out); } }
+function visit_arms(array<Arm> $arms, array<Node> &$out) {
+    foreach ($arms as $a) {
+        foreach ($a->pats as $p) {
+            match ($p) {
+                Value($e) => { visit($e, &$out); }
+                Bind($t, $n) => {
+                    if ($t != null) { $out[] = Node::Type($t, $a->pos); }
+                    $out[] = Node::Bind($n);
+                }
+                Case($of, $case, $names, $constant) => {
+                    if ($of != null) { $out[] = Node::Name(TYPE, $of, $a->pos); } else { $out[] = Node::Maybe($case); }
+                    foreach ($names as $n) { if ($n != null) { $out[] = Node::Bind($n); } }
+                }
+                Any => {}
+            }
+        }
+        visit_body($a->body, &$out);
+    }
+}
+function visit(Expr $e, array<Node> &$out) {
+    match ($e->kind) {
+        Str($p) => { foreach ($p as $x) { match ($x) { Code($e) => { visit($e, &$out); } Lit($s) => {} } } }
+        Var($n) => { $out[] = Node::Var($n); }
+        Mut($n) => { $out[] = Node::Var($n); }
+        Const($n) => { $out[] = Node::Name(CONST, $n, $e->pos); }
+        Ref($n) => { $out[] = Node::Name(FUNC, $n, $e->pos); }
+        List($v) => { visit_each($v, &$out); }
+        Case($n, $case, $v) => { $out[] = Node::Name(TYPE, $n, $e->pos); visit_each($v, &$out); }
+        Call($n, $v) => {
+            $out[] = Node::Name(FUNC, $n, $e->pos);
+            visit_each($v, &$out);
+            if ($n == "count" && count($v) == 1) {
+                $x = var_of($v[0]);
+                if ($x != null) { $out[] = Node::Base($x); }
+            }
+        }
+        Spawn($n, $v) => { $out[] = Node::Name(FUNC, $n, $e->pos); visit_each($v, &$out); }
+        Map($v) => { foreach ($v as $x) { visit($x->key, &$out); visit($x->value, &$out); } }
+        New($n, $v) => { $out[] = Node::Name(TYPE, $n, $e->pos); foreach ($v as $x) { visit($x->value, &$out); } }
+        Method($o, $n, $v) => { visit($o, &$out); visit_each($v, &$out); }
+        Apply($o, $v) => { visit($o, &$out); visit_each($v, &$out); }
+        Safe($a, $n, $b) => { visit($a, &$out); $out[] = Node::Bind($n); visit($b, &$out); }
+        Field($a, $n) => { visit($a, &$out); }
+        Named($n, $a) => { visit($a, &$out); }
+        Not($a) => { visit($a, &$out); }
+        Neg($a) => { visit($a, &$out); }
+        Flip($a) => { visit($a, &$out); }
+        Try($a) => { visit($a, &$out); }
+        Index($a, $b) => {
+            match ($a->kind) {
+                Index($x, $i) => {
+                    $vx = var_of($x);
+                    $vi = var_of($i);
+                    if ($vx != null && $vi != null) { $out[] = Node::Row($vx, $vi); }
+                }
+                default => {}
+            }
+            visit($a, &$out);
+            visit($b, &$out);
+            $n = var_of($a);
+            if ($n != null) { $out[] = Node::Base($n); }
+        }
+        Bin($op, $a, $b) => { visit($a, &$out); visit($b, &$out); }
+        With($o, $v) => { visit($o, &$out); foreach ($v as $x) { visit($x->value, &$out); } }
+        Cond($a, $b, $c) => { visit($a, &$out); visit($b, &$out); visit($c, &$out); }
+        Match($s, $a) => { visit($s, &$out); visit_arms($a, &$out); }
+        Receive($a, $after) => {
+            visit_arms($a, &$out);
+            if ($after != null) { visit($after->ms, &$out); visit_body($after->body, &$out); }
+        }
+        Lambda($l) => {
+            foreach ($l->params as $p) { $t = $p->ty; if ($t != null) { $out[] = Node::Type($t, $e->pos); } }
+            $ret = $l->ret;
+            if ($ret != null) { $out[] = Node::Type($ret, $e->pos); }
+            array<Node> $inside = [];
+            visit_body($l->body, &$inside);
+            foreach ($inside as $n) {
+                match ($n) { Var($x) => { $out[] = Node::Inner($x); } default => {} }
+                $out[] = $n;
+            }
+        }
+        default => {}
+    }
+}
+
+function var_of(Expr $e): ?string { return match ($e->kind) { Var($n) => $n, default => null }; }
+function mut_of(Expr $e): ?string { return match ($e->kind) { Mut($n) => $n, default => null }; }
+function int_of(Expr $e): ?int { return match ($e->kind) { Int($n) => $n, default => null }; }
+function int_expr(int $n, int $pos): Expr { return new Expr(Ex::Int($n), $pos); }
+function var_expr(string $n, int $pos): Expr { return new Expr(Ex::Var($n), $pos); }
+
+// What to put in place of types and names.
+struct Change {
+    fn(Ty): Ty $ty;
+    fn(int, string): string $name;
+    // For a name in a pattern: the constant that it is if it is not a case.
+    fn(string, ?string): ?string $maybe;
+}
+function change_all(array<Stmt> $all, Change $c): array<Stmt> { return array_map(fn($s) => new Stmt(change_st($s->kind, $c), $s->pos), $all); }
+function change_each(array<Expr> $all, Change $c): array<Expr> { return array_map(fn($e) => change($e, $c), $all); }
+function change_opt(?Expr $e, Change $c): ?Expr { if ($e == null) { return null; } return change($e, $c); }
+function change_st(St $s, Change $c): St {
+    return match ($s) {
+        Do($e) => St::Do(change($e, $c)),
+        Unset($e) => St::Unset(change($e, $c)),
+        Echo($v) => St::Echo(change_each($v, $c)),
+        Let($t, $n, $e) => St::Let(opt_ty($t, $c->ty), $n, change($e, $c)),
+        Set($a, $op, $b) => St::Set(change($a, $c), $op, change($b, $c)),
+        Unpack($t, $e) => St::Unpack(change_targets($t, $c), change($e, $c)),
+        Push($a, $b) => St::Push(change($a, $c), change($b, $c)),
+        If($x, $a, $b) => St::If(change($x, $c), change_all($a, $c), change_all($b, $c)),
+        Loop($x, $a, $b) => St::Loop(change($x, $c), change_all($a, $c), change_all($b, $c)),
+        Foreach($e, $k, $v, $b) => St::Foreach(change($e, $c), $k, $v, change_all($b, $c)),
+        Block($b) => St::Block(change_all($b, $c)),
+        Return($e) => St::Return(change_opt($e, $c)),
+        default => $s,
+    };
+}
+function change_targets(array<Target> $all, Change $c): array<Target> {
+    return array_map(fn($t) => new Target(change_opt($t->key, $c), match ($t->to) {
+        Skip => $t->to,
+        Place($e) => To::Place(change($e, $c)),
+        Parts($v) => To::Parts(change_targets($v, $c)),
+    }, $t->pos), $all);
+}
+function change_body(Body $b, Change $c): Body {
+    return match ($b) { One($e) => Body::One(change($e, $c)), Block($b) => Body::Block(change_all($b, $c)) };
+}
+function change_given(array<Given> $all, Change $c): array<Given> { return array_map(fn($g) => new Given($g->name, change($g->value, $c)), $all); }
+function change_pat(Pat $p, Change $c): Pat {
+    match ($p) {
+        Any => return $p,
+        Value($e) => return Pat::Value(change($e, $c)),
+        Bind($t, $n) => return Pat::Bind(opt_ty($t, $c->ty), $n),
+        Case($of, $case, $names, $constant) => {
+            if ($of != null) { return Pat::Case($c->name(TYPE, $of), $case, $names, $constant); }
+            return Pat::Case(null, $case, $names, $c->maybe($case, $constant));
+        }
+    }
+}
+function change_arms(array<Arm> $arms, Change $c): array<Arm> {
+    return array_map(fn($a) => new Arm(array_map(fn($p) => change_pat($p, $c), $a->pats), change_body($a->body, $c), $a->pos), $arms);
+}
+function change_after(?After $a, Change $c): ?After { if ($a == null) { return null; } return new After(change($a->ms, $c), change_body($a->body, $c)); }
+function change(Expr $e, Change $c): Expr {
+    return new Expr(match ($e->kind) {
+        Str($p) => Ex::Str(array_map(fn($x) => match ($x) { Code($e) => Piece::Code(change($e, $c)), Lit($s) => $x }, $p)),
+        Const($n) => Ex::Const($c->name(CONST, $n)),
+        Ref($n) => Ex::Ref($c->name(FUNC, $n)),
+        List($v) => Ex::List(change_each($v, $c)),
+        Case($n, $case, $v) => Ex::Case($c->name(TYPE, $n), $case, change_each($v, $c)),
+        Call($n, $v) => Ex::Call($c->name(FUNC, $n), change_each($v, $c)),
+        Spawn($n, $v) => Ex::Spawn($c->name(FUNC, $n), change_each($v, $c)),
+        Map($v) => Ex::Map(array_map(fn($x) => new Pair(change($x->key, $c), change($x->value, $c)), $v)),
+        New($n, $v) => Ex::New($c->name(TYPE, $n), change_given($v, $c)),
+        Method($o, $n, $v) => Ex::Method(change($o, $c), $n, change_each($v, $c)),
+        Apply($o, $v) => Ex::Apply(change($o, $c), change_each($v, $c)),
+        Safe($a, $n, $b) => Ex::Safe(change($a, $c), $n, change($b, $c)),
+        Field($a, $n) => Ex::Field(change($a, $c), $n),
+        Named($n, $a) => Ex::Named($n, change($a, $c)),
+        Not($a) => Ex::Not(change($a, $c)),
+        Neg($a) => Ex::Neg(change($a, $c)),
+        Flip($a) => Ex::Flip(change($a, $c)),
+        Try($a) => Ex::Try(change($a, $c)),
+        Index($a, $b) => Ex::Index(change($a, $c), change($b, $c)),
+        Bin($op, $a, $b) => Ex::Bin($op, change($a, $c), change($b, $c)),
+        With($o, $v) => Ex::With(change($o, $c), change_given($v, $c)),
+        Cond($x, $a, $b) => Ex::Cond(change($x, $c), change($a, $c), change($b, $c)),
+        Match($s, $a) => Ex::Match(change($s, $c), change_arms($a, $c)),
+        Receive($a, $after) => Ex::Receive(change_arms($a, $c), change_after($after, $c)),
+        Lambda($l) => Ex::Lambda(new Lambda(
+            array_map(fn($p) => new LambdaParam(opt_ty($p->ty, $c->ty), $p->name), $l->params), opt_ty($l->ret, $c->ty), change_body($l->body, $c))),
+        default => $e->kind,
+    }, $e->pos);
+}
+
+function subst_func(Func $f, array<string, Ty> $m): Func {
+    if (count($m) == 0) { return $f; }
+    $self = $m["self"] ?? Ty::Void;
+    $to = match ($self) { Named($n, $a) => $n, default => "" };
+    $ty = fn(Ty $t): Ty => subst($t, $m);
+    $c = new Change($ty, fn(int $kind, string $n): string {
+        if ($to == "" || $kind == CONST) { return $n; }
+        if ($kind == TYPE) { return $n == "self" ? $to : $n; } // `new self(...)`
+        return str_starts_with($n, "self::") ? $to . substr($n, 4, strlen($n)) : $n; // `self::make()`
+    }, fn(string $case, ?string $now): ?string => $now);
+    $none = $f->receives;
+    return $f with {
+        generics: [], bounds: [], params: array_map(fn($p) => new Param(subst($p->ty, $m), $p->name), $f->params), ret: subst($f->ret, $m),
+        receives: opt_ty($none, $ty), defaults: change_each($f->defaults, $c), body: change_all($f->body, $c),
+    };
+}
+
+// The expressions right inside of this one, in the order in which they are worked out.
+function kids(Expr $e): array<Expr> {
+    return match ($e->kind) {
+        Str($p) => array_map(fn($x) => match ($x) { Code($e) => $e, Lit($s) => int_expr(0, 0) }, array_filter($p, fn($x) => match ($x) { Code($e) => true, Lit($s) => false })),
+        List($v) => $v,
+        Case($n, $case, $v) => $v,
+        Call($n, $v) => $v,
+        Spawn($n, $v) => $v,
+        Map($v) => kids_of_map($v),
+        New($n, $v) => array_map(fn($x) => $x->value, $v),
+        Method($o, $n, $v) => array_merge([$o], $v),
+        Apply($o, $v) => array_merge([$o], $v),
+        Safe($a, $n, $b) => [$a, $b],
+        Index($a, $b) => [$a, $b],
+        Bin($op, $a, $b) => [$a, $b],
+        Field($a, $n) => [$a],
+        Named($n, $a) => [$a],
+        Not($a) => [$a],
+        Neg($a) => [$a],
+        Flip($a) => [$a],
+        Try($a) => [$a],
+        With($o, $v) => array_merge([$o], array_map(fn($x) => $x->value, $v)),
+        Cond($a, $b, $c) => [$a, $b, $c],
+        Match($s, $arms) => array_merge([$s], kids_of_arms($arms, null)),
+        Receive($arms, $after) => kids_of_arms($arms, $after),
+        Lambda($l) => kids_of_body($l->body),
+        default => [],
+    };
+}
+function kids_of_map(array<Pair> $all): array<Expr> {
+    array<Expr> $out = [];
+    foreach ($all as $p) { $out[] = $p->key; $out[] = $p->value; }
+    return $out;
+}
+function kids_of_body(Body $b): array<Expr> {
+    array<Expr> $out = [];
+    match ($b) {
+        One($e) => { $out[] = $e; }
+        Block($b) => { foreach ($b as $s) { exprs($s, &$out); } }
+    }
+    return $out;
+}
+function kids_of_arms(array<Arm> $arms, ?After $after): array<Expr> {
+    array<Expr> $out = [];
+    foreach ($arms as $a) { $out = array_merge($out, kids_of_body($a->body)); }
+    if ($after != null) { $out[] = $after->ms; $out = array_merge($out, kids_of_body($after->body)); }
+    return $out;
+}
+// All expressions in a statement that are not inside of another.
+function exprs(Stmt $s, array<Expr> &$out) {
+    match ($s->kind) {
+        Do($e) => { $out[] = $e; }
+        Unset($e) => { $out[] = $e; }
+        Let($t, $n, $e) => { $out[] = $e; }
+        Echo($v) => { foreach ($v as $e) { $out[] = $e; } }
+        Set($a, $op, $b) => { $out[] = $b; $out[] = $a; }
+        Push($a, $b) => { $out[] = $b; $out[] = $a; }
+        Unpack($t, $e) => { $out[] = $e; exprs_of_targets($t, &$out); }
+        If($c, $a, $b) => { $out[] = $c; foreach ($a as $s) { exprs($s, &$out); } foreach ($b as $s) { exprs($s, &$out); } }
+        Loop($c, $a, $b) => { $out[] = $c; foreach ($a as $s) { exprs($s, &$out); } foreach ($b as $s) { exprs($s, &$out); } }
+        Foreach($e, $k, $v, $b) => { $out[] = $e; foreach ($b as $s) { exprs($s, &$out); } }
+        Block($b) => { foreach ($b as $s) { exprs($s, &$out); } }
+        Return($e) => { if ($e != null) { $out[] = $e; } }
+        default => {}
+    }
+}
+function exprs_of_targets(array<Target> $all, array<Expr> &$out) {
+    foreach ($all as $t) {
+        $key = $t->key;
+        if ($key != null) { $out[] = $key; }
+        match ($t->to) {
+            Skip => {}
+            Place($e) => { $out[] = $e; }
+            Parts($v) => { exprs_of_targets($v, &$out); }
+        }
+    }
+}
+// Adds the variables that `&$x` hands out somewhere in this.
+function handed(Expr $e, array<string> &$out) {
+    match ($e->kind) {
+        Mut($n) => { $out[] = $n; }
+        default => { foreach (kids($e) as $k) { handed($k, &$out); } }
+    }
+}
+function hands_out(Expr $e): bool { return mut_of($e) != null || array_any(kids($e), fn($k) => hands_out($k)); }
+// Whether something is worked out before a call that changes a variable, and is used after it.
+function crossed(Expr $e): bool {
+    if (!hands_out($e)) { return false; }
+    $kids = kids($e);
+    $apart = match ($e->kind) {
+        Bin($op, $a, $b) => $op == "&&" || $op == "||" || $op == "??",
+        Cond($c, $a, $b) => true,
+        Match($s, $a) => true,
+        Receive($a, $after) => true,
+        Lambda($l) => true,
+        default => false,
+    };
+    return !$apart && crossing($kids) || array_any($kids, fn($k) => crossed($k));
+}
+function crossing(array<Expr> $all): bool {
+    $last = count($all) - 1;
+    while ($last >= 0 && (mut_of($all[$last]) != null || !hands_out($all[$last]))) { $last--; }
+    for ($i = 0; $i < $last; $i++) {
+        if (!match ($all[$i]->kind) { Int($v) => true, Float($v) => true, Bool($v) => true, Null => true, Mut($n) => true, default => false }) { return true; }
+    }
+    return false;
+}
+
+// Adds the names of the variables that these statements assign to. With `$muts`, there can be `&$x` in the program.
+function assigned(array<Stmt> $stmts, bool $muts, array<string, bool> &$out) {
+    foreach ($stmts as $s) {
+        if ($muts) {
+            array<Expr> $all = [];
+            exprs($s, &$all);
+            array<string> $names = [];
+            foreach ($all as $e) { handed($e, &$names); }
+            foreach ($names as $n) { $out[$n] = true; }
+        }
+        match ($s->kind) {
+            Let($t, $n, $e) => { $out[$n] = true; }
+            Unpack($t, $e) => { assigned_targets($t, &$out); }
+            Set($p, $op, $e) => { assigned_root($p, &$out); }
+            Push($p, $e) => { assigned_root($p, &$out); }
+            Unset($p) => { assigned_root($p, &$out); }
+            If($c, $a, $b) => { assigned($a, $muts, &$out); assigned($b, $muts, &$out); }
+            Loop($c, $a, $b) => { assigned($a, $muts, &$out); assigned($b, $muts, &$out); }
+            Foreach($e, $k, $v, $b) => { assigned($b, $muts, &$out); }
+            Block($b) => { assigned($b, $muts, &$out); }
+            Do($e) => {
+                match ($e->kind) {
+                    Match($on, $arms) => { foreach ($arms as $a) { assigned_body($a->body, $muts, &$out); } }
+                    Receive($arms, $after) => {
+                        foreach ($arms as $a) { assigned_body($a->body, $muts, &$out); }
+                        if ($after != null) { assigned_body($after->body, $muts, &$out); }
+                    }
+                    default => {}
+                }
+            }
+            default => {}
+        }
+    }
+}
+function assigned_body(Body $b, bool $muts, array<string, bool> &$out) {
+    match ($b) {
+        Block($s) => { assigned($s, $muts, &$out); }
+        // This can be a `match` with blocks as well.
+        One($e) => { assigned([new Stmt(St::Do($e), $e->pos)], $muts, &$out); }
+    }
+}
+// The variable that `$a->b[0]->c` is a part of.
+function root_of(Expr $e): ?string {
+    return match ($e->kind) {
+        Var($n) => $n,
+        Field($b, $n) => root_of($b),
+        Index($b, $i) => root_of($b),
+        default => null,
+    };
+}
+// Whether what `$e` gives stays there as long as the variables in `$changed` are the only ones that change.
+function stays(Expr $e, array<string, bool> $changed): bool {
+    $n = root_of($e);
+    return $n != null ? !isset($changed[$n]) : false;
+}
+function assigned_root(Expr $e, array<string, bool> &$out) {
+    match ($e->kind) {
+        Var($n) => { $out[$n] = true; }
+        Field($b, $n) => { assigned_root($b, &$out); }
+        Index($b, $i) => { assigned_root($b, &$out); }
+        default => {}
+    }
+}
+function assigned_targets(array<Target> $all, array<string, bool> &$out) {
+    foreach ($all as $t) {
+        match ($t->to) {
+            Skip => {}
+            Place($e) => { assigned_root($e, &$out); }
+            Parts($v) => { assigned_targets($v, &$out); }
+        }
+    }
+}

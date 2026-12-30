@@ -1,0 +1,1 @@
+function bad() { sleep_ms(5); panic("child"); } function main() { link(spawn bad()); sleep_ms(5000); } // crash: child

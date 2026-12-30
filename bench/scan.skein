@@ -1,0 +1,2 @@
+// Looks at each character of a text of 9 MB, 5 times.
+function main() { $s = str_repeat("The quick brown fox, jumps over 13 lazy dogs. ", 200000); $words = 0; $in = false; $digits = 0; $upper = 0; for ($r = 0; $r < 5; $r++) { for ($i = 0; $i < strlen($s); $i++) { $c = $s[$i]; if ($c >= "0" && $c <= "9") { $digits++; } if ($c >= "A" && $c <= "Z") { $upper++; } if ($c == " " || $c == "." || $c == ",") { $in = false; } else if (!$in) { $in = true; $words++; } } } echo $words, " ", $digits, " ", $upper, "\n"; }

@@ -1,0 +1,103 @@
+// Interfaces: as a bound of a type parameter, and as a type.
+interface Named { function name(): string; }
+
+interface Shape extends Named {
+    function area(): float;
+    function describe(): string { return $this->name() . " of " . $this->area(); }
+}
+
+struct Circle implements Shape {
+    float $r;
+    function area(): float { return 3.0 * $this->r * $this->r; }
+    function name(): string { return "circle"; }
+}
+struct Square implements Shape {
+    float $side;
+    function area(): float { return $this->side * $this->side; }
+    function name(): string { return "square"; }
+    function describe(): string { return "my own square"; }
+}
+
+// `self` is the struct that implements it.
+interface Ordered { function before(self $other): bool; }
+struct Age implements Ordered, Named {
+    int $years;
+    function before(self $other): bool { return $this->years < $other->years; }
+    function name(): string { return "age {$this->years}"; }
+}
+
+interface Source<T> {
+    function get(int $i): ?T;
+    function first(): ?T { return $this->get(0); }
+}
+struct Items<T> implements Source<T> {
+    array<T> $items;
+    function get(int $i): ?T { return $i < count($this->items) ? $this->items[$i] : null; }
+}
+
+struct Pair<T: Ordered> {
+    T $a;
+    T $b;
+    function low(): T { return $this->a->before($this->b) ? $this->a : $this->b; }
+}
+
+function lowest<T: Ordered>(array<T> $all): ?T {
+    $best = array_first($all);
+    foreach ($all as $x) {
+        if ($best == null || $x->before($best)) { $best = $x; }
+    }
+    return $best;
+}
+function label<T: Ordered & Named>(T $a, T $b): string { return ($a->before($b) ? $a : $b)->name(); }
+function total<T: Shape>(array<T> $all): float {
+    $sum = 0.0;
+    foreach ($all as $s) { $sum += $s->area(); }
+    return $sum;
+}
+function collect<T, S: Source<T>>(S $s): array<T> {
+    array<T> $out = [];
+    for ($i = 0; true; $i++) {
+        $x = $s->get($i);
+        if ($x == null) { return $out; }
+        $out[] = $x;
+    }
+}
+function show(Named $n): string { return "<" . $n->name() . ">"; }
+function painter() receives Shape { while (true) { receive { $s => { echo "painted ", $s->describe(), "\n"; } } } }
+
+function main() {
+    array<Shape> $all = [new Circle(1.0), new Square(2.0)];
+    foreach ($all as $s) { echo $s->describe(), "\n"; }
+    echo total($all), " ", total([new Circle(2.0), new Circle(1.0)]), "\n";
+    echo show(new Circle(1.0)), show($all[1]), show(new Age(3)), "\n";
+    $low = lowest([new Age(40), new Age(7), new Age(12)]);
+    if ($low != null) { echo $low->years, "\n"; }
+    echo label(new Age(5), new Age(4)), " ", new Pair(new Age(9), new Age(8))->low()->years, "\n";
+    $items = new Items(["a", "b"]);
+    Source<string> $source = $items;
+    echo $source->first() ?? "none", " ", count(collect($items)), " ", collect($source)[1], "\n";
+    ?Shape $maybe = null;
+    echo $maybe == null ? "none\n" : "some\n";
+    $maybe = new Square(1.0);
+    if ($maybe != null) { echo $maybe->area(), "\n"; }
+    array<string, Shape> $by = ["x" => new Circle(1.0)];
+    $by["y"] = new Square(3.0);
+    foreach ($by as $k => $v) { echo $k, " ", $v->area(), "\n"; }
+    $p = spawn painter();
+    send($p, new Circle(2.0));
+    send($p, $all[1]);
+    sleep_ms(20);
+}
+// out: circle of 3
+// out: my own square
+// out: 7 15
+// out: <circle><square><age 3>
+// out: 7
+// out: age 4 8
+// out: a 2 b
+// out: none
+// out: 1
+// out: x 3
+// out: y 9
+// out: painted circle of 12
+// out: painted my own square

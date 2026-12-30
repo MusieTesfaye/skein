@@ -1,0 +1,516 @@
+// The command line.
+import "os.skein";
+import "cache.skein";
+import "fmt.skein";
+import "parser.skein";
+import "names.skein";
+import "gen.skein";
+
+const STD = embed("../std/std.skein");
+const STD_HTTP = embed("../std/http.skein");
+const HELP = embed("help.txt");
+
+// ---- Reading a program ----
+
+function new_program(): Program { return new Program([], [], [], [], [], [], "", [], [], []); }
+struct Read { Source $src; Program $prog; Links $links; bool $muts; }
+
+function report(Source $src, Error $e) {
+    $n = 0;
+    foreach ($src->starts as $i => $from) { if ($from <= $e->pos) { $n = $i; } }
+    $from = $src->starts[$n];
+    $to = $n + 1 < count($src->starts) ? $src->starts[$n + 1] : strlen($src->text);
+    $pos = min($e->pos, $to);
+    $line = 1;
+    $start = $from;
+    for ($i = $from; $i < $pos; $i++) { if (ord($src->text, $i) == 10) { $line++; $start = $i + 1; } }
+    $col = 1;
+    // What follows the first byte of a letter does not count.
+    for ($i = $start; $i < $pos; $i++) { if ((ord($src->text, $i) & 192) != 128) { $col++; } }
+    $end = $start;
+    while ($end < $to) { if (ord($src->text, $end) == 10) { break; } $end++; }
+    $shown = str_replace("\t", " ", rtrim(substr($src->text, $start, $end - $start), "\r"));
+    $gutter = str_repeat(" ", strlen("$line"));
+    error_log("error: $e->msg\n$gutter--> {$src->names[$n]}:$line:$col\n$gutter |\n$line | $shown\n$gutter | " . str_repeat(" ", $col - 1) . "^\n");
+}
+function stop(Source $src, array<Error> $errors) {
+    foreach ($errors as $e) { report($src, $e); }
+    exit(2);
+}
+function stop_at(Source $src, int $pos, string $msg) { stop($src, [new Error($pos, $msg)]); }
+
+function add(Read &$r, string $name, string $origin, string $text) {
+    $start = strlen($r->src->text);
+    $r->src->text .= $text;
+    $r->src->text .= "\n";
+    $r->src->starts[] = $start;
+    $r->src->names[] = $name;
+    $prog = $r->prog;
+    $r->prog = new_program(); // so that the other one can be changed where it is
+    $done = parse($r->src->text, $start, $start + strlen($text), &$prog);
+    $r->prog = $prog;
+    match ($done) {
+        Ok($muts) => { if ($muts) { $r->muts = true; } }
+        Err($e) => { stop($r->src, [$e]); }
+    }
+    $r->prog->units[count($r->prog->units) - 1]->origin = $origin;
+}
+// The text of a file, which has to be UTF-8.
+function text_of(Files $files, string $path): Result<string, string> {
+    $t = try $files->read($path);
+    return is_utf8($t) ? Result::Ok($t) : Result::Err("stream did not contain valid UTF-8");
+}
+function is_utf8(string $s): bool {
+    $i = 0;
+    $end = strlen($s);
+    while ($i < $end) {
+        $c = ord($s, $i);
+        $i++;
+        if ($c < 128) { continue; }
+        $more = $c >= 194 && $c < 224 ? 1 : ($c >= 224 && $c < 240 ? 2 : ($c >= 240 && $c < 245 ? 3 : 0));
+        if ($more == 0 || $i + $more > $end) { return false; }
+        $next = ord($s, $i);
+        if ($c == 224 && $next < 160 || $c == 237 && $next > 159 || $c == 240 && $next < 144 || $c == 244 && $next > 143) { return false; }
+        for ($k = 0; $k < $more; $k++) { if ((ord($s, $i + $k) & 192) != 128) { return false; } }
+        $i += $more;
+    }
+    return true;
+}
+// A file that has to be read: what to call it, where it was asked for, and the package that it is from.
+struct Wanted { string $path; string $name; int $pos; string $origin; bool $c; }
+struct Want { string $origin; int $pos; }
+function first_part(string $path): string { return explode("/", $path)[0]; }
+// Below the directory, or null.
+function below(string $path, string $dir): ?string {
+    if ($dir == "") { return null; }
+    $dir = str_ends_with($dir, "/") ? $dir : "$dir/";
+    return str_starts_with($path, $dir) ? substr($path, strlen($dir), strlen($path)) : null;
+}
+function embedded(Expr $e): ?Expr {
+    match ($e->kind) {
+        Call($f, $args) => return $f == "embed" && count($args) == 1 ? $args[0] : null,
+        default => return null,
+    }
+}
+function plain_text(Expr $e): ?string {
+    match ($e->kind) {
+        Str($p) => {
+            if (count($p) != 1) { return null; }
+            return match ($p[0]) { Lit($s) => $s, default => null };
+        }
+        default => return null,
+    }
+}
+// Reads a file and everything that it imports.
+function read_program(Files $files, string $file): Read {
+    $r = new Read(new Source("", [], []), new_program(), new Links([], [], "", false, false), false);
+    array<string, bool> $done = [];
+    // The packages that may use C, and those that want to.
+    $may = ["" => true];
+    array<Want> $wants = [];
+    $root = parent($file);
+    $whole_root = $root == "" ? "" : os_real($root) ?? "";
+    $packages = os_real(join_path($root, "packages")) ?? "";
+    $todo = [new Wanted($file, $file, -1, "", false)];
+    add(&$r, "std", "std", STD);
+    while (count($todo) > 0) {
+        $t = $todo[count($todo) - 1];
+        $todo = array_slice($todo, 0, count($todo) - 1);
+        $origin = $t->origin;
+        $path = $t->name;
+        $text = "";
+        $why = "";
+        if (str_starts_with($t->name, "std:")) {
+            if ($t->name == "std:http") { $text = STD_HTTP; } else { $why = "there is no such file in the standard library"; }
+        } else {
+            $real = os_real($t->path);
+            if ($real == null) { $why = os_error(); }
+            else {
+                $path = $real;
+                match (text_of($files, $real)) { Ok($s) => { $text = $s; } Err($e) => { $why = $e; } }
+            }
+        }
+        if ($why != "") {
+            if ($t->pos >= 0) { stop_at($r->src, $t->pos, "cannot read $t->name: $why"); }
+            cannot("cannot read $t->name: $why");
+        }
+        $inside = below($path, $packages);
+        if ($inside != null) { $origin = first_part($inside); }
+        if ($t->c) { $may[$origin] = true; }
+        if (isset($done[$path])) { continue; }
+        $done[$path] = true;
+        $here = parent($path);
+        $externs = count($r->prog->externs);
+        $imports = count($r->prog->imports);
+        $consts = count($r->prog->consts);
+        add(&$r, $t->name, $origin, $text);
+        // `const TEXT = embed("file");` puts what is in a file into the program.
+        for ($i = $consts; $i < count($r->prog->consts); $i++) {
+            $e = embedded($r->prog->consts[$i]->value);
+            if ($e == null) { continue; }
+            $from = plain_text($e);
+            if ($from == null) { continue; }
+            if ($origin != "" && (str_starts_with($from, "/") || in_array("..", explode("/", $from)))) {
+                stop_at($r->src, $e->pos, "a package can only `embed` files that are next to it or below");
+            }
+            match (text_of($files, join_path($here, $from))) {
+                Ok($s) => { $r->prog->consts[$i]->value = new Expr(Ex::Str([Piece::Lit($s)]), $r->prog->consts[$i]->value->pos); }
+                Err($why) => { stop_at($r->src, $e->pos, "cannot read $from: $why"); }
+            }
+        }
+        foreach (array_slice($r->prog->externs, $externs) as $e) {
+            $wants[] = new Want($origin, $e->pos);
+            foreach ($e->from as $from) {
+                if (!str_ends_with($from, ".c")) {
+                    if (!in_array($from, $r->links->libs)) { $r->links->libs[] = $from; }
+                    continue;
+                }
+                $f = os_real(join_path($here, $from));
+                if ($f == null) { stop_at($r->src, $e->pos, "cannot read $from: " . os_error()); }
+                elseif (!in_array($f, $r->links->files)) { $r->links->files[] = $f; }
+            }
+        }
+        foreach (array_reverse(array_slice($r->prog->imports, $imports)) as $i) {
+            if ($i->c && $origin != "") { stop_at($r->src, $i->pos, "only the program itself can allow a package to use C, so leave out `with extern`"); }
+            if (str_starts_with($i->name, "std:")) { $todo[] = new Wanted("", $i->name, $i->pos, "std", false); continue; }
+            // Next to the file that asks for it, or else in the packages of the project.
+            $near = join_path($here, $i->name);
+            $package = join_path(join_path($root, "packages"), $i->name);
+            if (there($near) || !there($package)) { $todo[] = new Wanted($near, below($near, $whole_root) ?? $near, $i->pos, $origin, $i->c); }
+            else { $todo[] = new Wanted($package, "packages/$i->name", $i->pos, first_part($i->name), $i->c); }
+        }
+    }
+    array<Error> $errors = [];
+    foreach ($wants as $w) {
+        if (!isset($may[$w->origin])) {
+            $errors[] = new Error($w->pos, "the package `$w->origin` uses C, which can do everything that this user can, without a `System`: if you trust it, write `import \"$w->origin/...\" with extern;` in the program");
+        }
+    }
+    if (count($errors) > 0) { stop($r->src, $errors); }
+    return $r;
+}
+
+// What to do with the `test` blocks of a program.
+enum Tests { case Skip; case Check; case Run; }
+struct Made { string $code; Links $links; }
+function quote_text(string $s): string { return "'" . str_replace("'", "\\'", str_replace("\\", "\\\\", $s)) . "'"; }
+function to_c(Files $files, string $file, Tests $tests): Made {
+    $r = read_program($files, $file);
+    $from = $r->src->starts[1];
+    $to = count($r->src->starts) > 2 ? $r->src->starts[2] : strlen($r->src->text);
+    $own = array_filter($r->prog->tests, fn($t) => $t->pos >= $from && $t->pos < $to);
+    $has_main = array_any($r->prog->funcs, fn($f) => $f->name == "main" && $f->pos >= $from && $f->pos < $to);
+    if ($tests == Tests::Skip) {
+        $names = array_map(fn($t) => $t->name, $r->prog->tests);
+        if (count($names) > 0) { $r->prog->funcs = array_filter($r->prog->funcs, fn($f) => !in_array($f->name, $names)); }
+    } elseif ($tests == Tests::Run || count($own) > 0 && !$has_main) {
+        if (count($own) == 0) { cannot("there is no `test \"...\" { }` in $file"); }
+        $names = implode(", ", array_map(fn($t) => quote_text($t->what), $own));
+        $funcs = implode(", ", array_map(fn($t) => "$t->name(...)", $own));
+        $ns = count($r->prog->units) > 1 ? $r->prog->units[1]->ns : "";
+        for ($i = 0; $i < count($r->prog->funcs); $i++) {
+            $f = $r->prog->funcs[$i];
+            if ($f->name == "main" && $f->pos >= $from && $f->pos < $to) { $r->prog->funcs[$i]->name = "main__"; }
+        }
+        add(&$r, "<tests>", "", ($ns == "" ? "" : "namespace $ns; ") . "function main() receives TestEvent { \\run_tests([$names], [$funcs]); }");
+    }
+    $prog = $r->prog;
+    $links = $r->links;
+    $errors = resolve(&$prog, $r->src->std_end());
+    if (count($errors) > 0) { stop($r->src, $errors); }
+    match (compile($r->src, $prog, $r->muts, &$links)) {
+        Ok($c) => return new Made(($links->alone ? "#define FAR_ALL true\n" : "") . RUNTIME . "\n$c", $links),
+        Err($e) => { stop($r->src, $e); panic("not reached"); }
+    }
+}
+
+// ---- Building ----
+
+struct Flags {
+    bool $dev;
+    bool $symbols;
+    // For the processor of this computer only.
+    bool $native;
+    bool $lib;
+}
+function cc_flags(System $sys, Flags $f, string $code, bool $alone): array<string> {
+    $all = ["-std=gnu11", "-fwrapv", "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off", "-ffixed-r15", "-fno-plt", "-pthread", "-Wl,-z,now"];
+    // Without looking at how much stack each function needs, so every process gets a large one.
+    if ($f->dev) { $all = array_merge($all, ["-Og", "-DFAR_ALL=true"]); }
+    else { $all = array_merge($all, ["-O2", "-ftree-vectorize", "-fvect-cost-model=dynamic", "-falign-functions=64", $alone ? "-Wframe-larger-than=16384" : "-Wframe-larger-than=512"]); }
+    // In a very large program that makes too much code.
+    if (!$f->dev && strlen($code) < 1000000) { $all = array_merge($all, ["--param", "early-inlining-insns=60", "--param", "max-inline-insns-auto=60"]); }
+    if ($f->native) { $all[] = "-march=native"; }
+    if ($f->lib) { $all = array_merge($all, ["-shared", "-fPIC", "-fvisibility=hidden"]); }
+    if (!$f->symbols) { $all[] = "-s"; }
+    if ($sys->env("SKEIN_CHECK") != null) { $all[] = "-DRT_CHECK"; }
+    // A large program is split up after it was looked at as a whole. For a small one that takes longer.
+    $jobs = parse_int($sys->env("SKEIN_JOBS") ?? "") ?? min(cores(), 8);
+    if (!$f->dev && $jobs > 1 && strlen($code) > 200000) { $all[] = "-flto=$jobs"; }
+    return $all;
+}
+function c_compiler(System $sys): string { return $sys->env("CC") ?? "cc"; }
+// A new directory that only this user can write to.
+function private_dir(System $sys): string {
+    $base = $sys->env("TMPDIR") ?? "/tmp";
+    for ($n = 0; $n < 1000; $n++) {
+        $d = join_path($base, "skein-" . os_pid() . "-$n");
+        if (os_make_dir($d)) { return $d; }
+    }
+    cannot("cannot create a temporary directory");
+    return "";
+}
+function remove_dir(Files $files, string $dir) {
+    match ($files->list($dir)) { Ok($all) => { foreach ($all as $f) { $files->delete(join_path($dir, $f)); } } Err($e) => {} }
+    $files->delete($dir);
+}
+// Builds a program and gives the file it is in, which is in the cache, or else in the directory.
+function make(System $sys, Made $m, Flags $flags, string $dir): string {
+    if (!$m->links->main && !$flags->lib) { cannot("there is no `function main()` to start with: with `skein lib` this becomes a library"); }
+    $args = cc_flags($sys, $flags, $m->code, $m->links->alone);
+    // Files in C can include others, and libraries can change, so that is always done again.
+    $cache = count($m->links->files) == 0 && count($m->links->libs) == 0 ? cache_dir($sys) : null;
+    if ($cache != null) {
+        $key = cache_key($sys, c_compiler($sys), [implode(" ", $args), $m->code]);
+        if ($key != null) {
+            $have = cached($cache, $key);
+            if ($have != null) { return $have; }
+            $new = new_file($cache);
+            compile_c($sys, $m, $args, $new);
+            match (keep($sys->files(), $cache, $key, $new)) { Ok($f) => return $f, Err($e) => { cannot("cannot write to the cache: $e"); } }
+        }
+    }
+    $out = join_path($dir, "program");
+    compile_c($sys, $m, $args, $out);
+    return $out;
+}
+function compile_c(System $sys, Made $m, array<string> $flags, string $out) {
+    $dir = private_dir($sys);
+    // So that its messages can be understood here.
+    $lang = $sys->env("LC_ALL");
+    os_env("LC_ALL", "C");
+    $r = run_cc($sys, $m, $flags, $out, $dir);
+    os_env("LC_ALL", $lang);
+    remove_dir($sys->files(), $dir);
+    match ($r) { Ok($x) => {} Err($e) => { cannot($e); } }
+}
+function no_cc(string $e): string { return "cannot start the C compiler: $e"; }
+function run_cc(System $sys, Made $m, array<string> $flags, string $out, string $dir): Result<bool, string> {
+    $cc = c_compiler($sys);
+    $c = join_path($dir, "program.c");
+    try $sys->files()->write($c, $m->code);
+    // The files in C are compiled like any others: nothing in them has to know about processes.
+    array<string> $objects = [];
+    foreach ($m->links->files as $i => $f) {
+        $o = join_path($dir, "$i.o");
+        $r = try map_err($sys->programs()->run($cc, ["-O2", "-fPIC", "-pthread", "-c", $f, "-o", $o]), fn($e) => no_cc($e));
+        error_write($r->err);
+        if ($r->code != 0) { return Result::Err("cannot compile $f"); }
+        $objects[] = $o;
+    }
+    // Functions that need too much stack for a small one only show once they are compiled, so that is told to the compiler
+    // the next time around.
+    array<string, bool> $far = [];
+    for ($round = 0; $round < 6; $round++) {
+        $args = $flags;
+        if ($round == 5) { $args[] = "-DFAR_ALL=true"; }
+        foreach (sort(array_keys($far)) as $f) { $args[] = "-DFAR_$f"; }
+        $args = array_merge($args, [$c, "-o", $out]);
+        $args = array_merge($args, $objects);
+        foreach ($m->links->libs as $l) { $args[] = "-l$l"; }
+        $args[] = "-lm";
+        $r = try map_err($sys->programs()->run($cc, $args), fn($e) => no_cc($e));
+        if ($r->code != 0) { return Result::Err(cc_error($r->err, $m->links->libs)); }
+        $name = "";
+        $more = false;
+        foreach (explode("\n", $r->err) as $l) {
+            $n = after($l, "In function '");
+            if ($n != null) { $name = before($n, "'"); }
+            $size = after($l, "the frame size of ");
+            if ($size == null) { continue; }
+            if ((parse_int(before($size, " ")) ?? 1000000) > 16384) { return Result::Err("a function needs too much stack: $name"); }
+            if (!str_ends_with($name, "\$body") && !isset($far[$name])) { $far[$name] = true; $more = true; }
+        }
+        if (!$more) { return Result::Ok(true); }
+    }
+    return Result::Ok(true);
+}
+function cc_error(string $text, array<string> $libs): string {
+    foreach ($libs as $l) {
+        if (str_contains($text, "cannot find -l$l:") || str_contains($text, "cannot find -l$l\n")) {
+            return "there is no library `$l` here: the package that has it for developers may be missing (such as lib$l-dev)";
+        }
+    }
+    $name = after($text, "undefined reference to `");
+    if ($name != null) { return "there is no C function `" . before($name, "'") . "` in what `extern` names"; }
+    return "bug in skein: the C compiler (gcc 11 or later is needed) refused its output\n$text";
+}
+function after(string $text, string $find): ?string {
+    $i = strpos($text, $find);
+    return $i == null ? null : substr($text, $i + strlen($find), strlen($text));
+}
+function before(string $text, string $find): string { return substr($text, 0, strpos($text, $find) ?? strlen($text)); }
+function map_err<T>(Result<T, string> $r, fn(string): string $f): Result<T, string> { return match ($r) { Ok($v) => Result::Ok($v), Err($e) => Result::Err($f($e)) }; }
+
+// Puts the program where it was asked for, in one step, also while an older one is running.
+function build(System $sys, Made $m, Flags $flags, string $out) {
+    $files = $sys->files();
+    $dir = private_dir($sys);
+    $exe = make($sys, $m, $flags, $dir);
+    $new = join_path(parent($out), "." . base_name($out) . "." . os_pid());
+    $done = put_file($files, $exe, $new, $out);
+    remove_dir($files, $dir);
+    match ($done) { Ok($x) => {} Err($e) => { $files->delete($new); cannot("cannot write $out: $e"); } }
+}
+function put_file(Files $files, string $from, string $new, string $to): Result<string, string> {
+    $data = try $files->read($from);
+    try $files->write($new, $data);
+    if (!os_can_run($new)) { return Result::Err(os_error()); }
+    return $files->rename($new, $to);
+}
+// A library, and its header.
+function library(System $sys, string $file, Flags $flags, string $out) {
+    $m = to_c($sys->files(), $file, Tests::Skip);
+    if ($m->links->header == "") { cannot("there is no `export function` in $file"); }
+    $name = base_name($out);
+    $short = explode(".", str_starts_with($name, "lib") ? substr($name, 3, strlen($name)) : $name)[0];
+    $id = "";
+    for ($i = 0; $i < strlen($short); $i++) {
+        $c = ord($short, $i);
+        $id .= is_letter($c) || is_digit($c) ? chr($c) : (($c & 192) == 128 ? "" : "_");
+    }
+    if ($id == "" || is_digit(at($id, 0, 1))) { cannot("a library cannot have the name $name"); }
+    if (in_array($id, ["c", "m", "dl", "rt", "pthread", "util"])) { cannot("lib$id.so is a part of the system: choose another name with `-o`"); }
+    $header = "// Made by skein from $file. Any thread can call these, also at the same time.\n#pragma once\n#include <stdbool.h>\n#include <stdint.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+        . $m->links->header . "\n// Why the last call of this thread crashed, or NULL if it did not. A function that crashed gives 0 or NULL.\nconst char *{$id}_error(void);\n\n#ifdef __cplusplus\n}\n#endif\n";
+    build($sys, new Made("#define SKEIN_ERROR {$id}_error\n$m->code", $m->links), $flags with { lib: true }, $out);
+    $h = join_path(parent($out), "$short.h");
+    match ($sys->files()->write($h, $header)) { Ok($x) => {} Err($e) => { cannot("cannot write $h: $e"); } }
+}
+// Gets a program ready to run, and gives where it is. Its file is open, so it can be removed meanwhile.
+function ready(System $sys, Made $m, Flags $flags, string $name): string {
+    $dir = private_dir($sys);
+    $fd = os_open(make($sys, $m, $flags, $dir));
+    remove_dir($sys->files(), $dir);
+    if ($fd < 0) { cannot(os_error()); }
+    os_arg($name);
+    return "/proc/self/fd/$fd";
+}
+
+// ---- Commands ----
+
+function formatted(string $file, string $text): string {
+    match (format($text)) {
+        Ok($s) => return $s,
+        Err($e) => { stop(new Source($text, [0], [$file]), [$e]); return ""; }
+    }
+}
+function read_file(Files $files, string $file): string {
+    match (text_of($files, $file)) { Ok($s) => return $s, Err($e) => { cannot("cannot read $file: $e"); return ""; } }
+}
+function input(System $sys): string {
+    $out = "";
+    while (true) {
+        $l = $sys->read_line();
+        if ($l == null) { return $out; }
+        $out .= "$l\n";
+    }
+}
+function fmt_command(System $sys, array<string> $files) {
+    if ($files == ["-"]) { echo formatted("<input>", input($sys)); return; }
+    $check = $files[0] == "--check";
+    $bad = false;
+    foreach ($check ? array_slice($files, 1) : $files as $f) {
+        $old = read_file($sys->files(), $f);
+        $new = formatted($f, $old);
+        if ($new == $old) { continue; }
+        $bad = true;
+        if ($check) { error_log("$f is not formatted"); continue; }
+        match ($sys->files()->write($f, $new)) { Ok($x) => {} Err($e) => { cannot("cannot write $f: $e"); } }
+        echo "$f\n";
+    }
+    if ($check && $bad) { exit(1); }
+}
+// Gets a package with git, and writes down which version it was.
+function add_package(System $sys, string $url) {
+    $short = rtrim($url, "/");
+    $name = $short;
+    foreach (["/", ":"] as $sep) { $all = explode($sep, $name); $name = $all[count($all) - 1]; }
+    while (str_ends_with($name, ".git")) { $name = substr($name, 0, strlen($name) - 4); }
+    $good = $name != "" && !str_starts_with($name, ".");
+    for ($i = 0; $i < strlen($name); $i++) { $c = ord($name, $i); if (!is_letter($c) && !is_digit($c) && $c != 45 && $c != 95 && $c != 46) { $good = false; } }
+    if (!$good) { cannot("cannot tell the name of the package from $url"); }
+    $dir = "packages/$name";
+    if (there($dir)) { cannot("$dir is there already"); }
+    $o = git($sys, ["clone", "--quiet", "--depth", "1", "--", $url, $dir]);
+    if ($o->code != 0) { cannot(trim($o->err)); }
+    $version = trim(git($sys, ["-C", $dir, "rev-parse", "HEAD"])->out);
+    match ($sys->files()->append("packages.txt", "$name $url $version\n")) { Ok($x) => {} Err($e) => { cannot("cannot write packages.txt: $e"); } }
+    echo "added $name at $version\nuse it with: import \"$name/<file>.skein\";\n";
+}
+function git(System $sys, array<string> $args): Ran {
+    match ($sys->programs()->run("git", $args)) { Ok($r) => return $r, Err($e) => { cannot("cannot run git: $e"); return new Ran(1, "", ""); } }
+}
+const NEW_MAIN = "function greeting(string \$name): string { return \"Hello, \$name!\"; }\n\nfunction main(System \$sys) {\n    echo greeting(\$sys->args[0] ?? \"world\"), \"\\n\";\n}\n\ntest \"it greets\" {\n    assert(greeting(\"Sara\") == \"Hello, Sara!\");\n}\n";
+function new_project(Files $files, string $dir) {
+    match ($files->make_dir($dir)) { Ok($x) => {} Err($e) => { cannot("cannot make $dir: $e"); } }
+    foreach (["main.skein" => NEW_MAIN, ".gitignore" => "/main\n"] as $name => $text) {
+        match ($files->write(join_path($dir, $name), $text)) { Ok($x) => {} Err($e) => { cannot("cannot write $name: $e"); } }
+    }
+    echo "made $dir\nrun it with: skein run $dir/main.skein\ntest it with: skein test $dir/main.skein\n";
+}
+function usage() { error_write(HELP); exit(2); }
+
+function main(System $sys) {
+    $args = $sys->args;
+    $files = $sys->files();
+    if (count($args) == 0) { usage(); }
+    $command = $args[0];
+    $rest = array_slice($args, 1);
+    $flags = new Flags(false, false, false, false);
+    if (in_array($command, ["run", "build", "test", "lib"])) {
+        while (count($rest) > 0) {
+            $f = $rest[0];
+            if ($f == "--dev") { $flags->dev = true; }
+            elseif ($f == "--symbols") { $flags->symbols = true; }
+            elseif ($f == "--native") { $flags->native = true; }
+            elseif (str_starts_with($f, "-")) { cannot("there is no flag `$f`"); }
+            else { break; }
+            $rest = array_slice($rest, 1);
+        }
+    }
+    $n = count($rest);
+    if (in_array($command, ["version", "--version", "-V"]) && $n == 0) { echo "skein ", VERSION, "\n"; return; }
+    if (in_array($command, ["help", "--help", "-h"]) && $n == 0) { echo HELP; return; }
+    if ($n == 0) { usage(); }
+    $file = $rest[0];
+    $out = $n == 3 ? ($rest[1] == "-o" ? $rest[2] : "") : "";
+    if (in_array($command, ["add", "check", "c", "new"]) && $n != 1 || in_array($command, ["build", "lib"]) && $n != 1 && $out == "") { usage(); }
+    if ($command == "fmt" && $rest == ["--check"]) { usage(); }
+    match ($command) {
+        "fmt" => { fmt_command($sys, $rest); }
+        "add" => { add_package($sys, $file); }
+        "check" => { to_c($files, $file, Tests::Check); }
+        "c" => { echo to_c($files, $file, Tests::Skip)->code, "\n"; }
+        "build" => { build($sys, to_c($files, $file, Tests::Skip), $flags, $out != "" ? $out : join_path(parent($file), stem(base_name($file)))); }
+        "lib" => { library($sys, $file, $flags, $out != "" ? $out : join_path(parent($file), "lib" . stem(base_name($file)) . ".so")); }
+        "run" => {
+            $exe = ready($sys, to_c($files, $file, Tests::Skip), $flags, $file);
+            foreach (array_slice($rest, 1) as $a) { os_arg($a); }
+            os_exec($exe);
+            cannot(os_error());
+        }
+        "test" => {
+            $good = true;
+            foreach ($rest as $f) {
+                if ($n > 1) { echo "$f\n"; }
+                $code = os_run(ready($sys, to_c($files, $f, Tests::Run), $flags, $f));
+                if ($code < 0) { cannot(os_error()); }
+                if ($code != 0) { $good = false; }
+            }
+            if (!$good) { exit(1); }
+        }
+        "new" => { new_project($files, $file); }
+        default => { usage(); }
+    }
+}

@@ -1,0 +1,1 @@
+function main() { if (true) { $x = 1; } echo $x; } // error: has no value here

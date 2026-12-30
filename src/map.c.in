@@ -1,0 +1,135 @@
+
+@ENT
+// How much memory the entries need, with `idx` after them and then a bit for each entry that was taken out.
+static inline size_t @M_bytes(int64_t cap) { return rt_size(cap, sizeof(@M_ent) + 8) + cap / 64 * 8 + 8; }
+
+// The key that was looked for last and where it was, since a key that is read is often written right after.
+struct @M { int64_t rc, len, used, cap; @M_ent *e; uint32_t *idx; @KT last; int64_t last_at; };
+static @M *@M_new(Proc *p) { @M *m = rt_alloc(p, sizeof *m); memset(m, 0, sizeof *m); m->rc = 1; m->last_at = -1; return m; }
+static inline void ret_@M(@M *m) { m->rc++; }
+static inline uint64_t *@M_bits(@M *m) { return (uint64_t *)(m->idx + m->cap * 2); }
+static inline bool @M_dead(@M *m, int64_t i) { return m->len != m->used && @M_bits(m)[i / 64] >> (i % 64) & 1; }
+static void @M_table(Proc *p, @M *m, int64_t cap) {
+  if (cap > (int64_t)1 << 30) rt_oom();
+  m->e = rt_alloc(p, @M_bytes(cap));
+  m->idx = (uint32_t *)(m->e + cap);
+  memset(m->idx, 0, cap * 8 + cap / 64 * 8 + 8);
+  m->cap = cap;
+  m->used = m->len = 0;
+}
+static void rel_@M(Proc *p, @M *m) {
+  if (--m->rc) return;
+  FAR_REL(@M, m)
+  for (int64_t i = 0; i < m->used; i++) if (!@M_dead(m, i)) { rel_@K(p, m->e[i].k); rel_@V(p, m->e[i].v); }
+  if (m->cap) rt_free(p, m->e, @M_bytes(m->cap));
+  rt_free(p, m, sizeof *m);
+}
+static int64_t @M_probe(@M *m, @KT k, uint32_t h) {
+  if (!m->cap) return -1;
+  uint64_t mask = m->cap * 2 - 1;
+  for (uint64_t i = h & mask; m->idx[i]; i = (i + 1) & mask) {
+    @M_ent *e = &m->e[m->idx[i] - 1];
+    if (@SAME same_@K(e->k, k) && !@M_dead(m, m->idx[i] - 1)) return m->idx[i] - 1;
+  }
+  return -1;
+}
+static inline bool @M_again(@M *m, @KT k) {
+  int64_t i = m->last_at;
+  // The key can be another string at the same address, so it is compared.
+  return m->last == k && i >= 0 && i < m->used && !@M_dead(m, i) && same_@K(m->e[i].k, k);
+}
+static int64_t @M_find(@M *m, @KT k) {
+  if (!m->len) return -1;
+  if (@M_again(m, k)) return m->last_at;
+  m->last = k;
+  return m->last_at = @M_probe(m, k, hash_@K(k));
+}
+static int64_t @M_add(@M *m, @KT k, uint32_t h) {
+  uint64_t mask = m->cap * 2 - 1, i = h & mask;
+  while (m->idx[i]) i = (i + 1) & mask;
+  m->e[m->used] = (@M_ent){ .k = k @SET };
+  m->len++;
+  m->idx[i] = ++m->used;
+  return m->used - 1;
+}
+// Makes room without a second copy: the entries stay at the start of the block, and only the table is made again.
+static void @M_rebuild(Proc *p, @M *m, int64_t cap) {
+  if (cap > (int64_t)1 << 30) rt_oom();
+  int64_t n = m->used;
+  if (m->len != n) { n = 0; for (int64_t i = 0; i < m->used; i++) if (!@M_dead(m, i)) m->e[n++] = m->e[i]; }
+  if (cap != m->cap) m->e = rt_grow(p, m->e, n * sizeof(@M_ent), m->cap ? @M_bytes(m->cap) : 0, @M_bytes(cap));
+  m->idx = (uint32_t *)(m->e + cap);
+  memset(m->idx, 0, cap * 8 + cap / 64 * 8 + 8);
+  m->cap = cap;
+  m->used = m->len = n;
+  m->last_at = -1;
+  uint64_t mask = cap * 2 - 1;
+  for (int64_t i = 0; i < n; i++) {
+    uint64_t at = @OLD & mask;
+    while (m->idx[at]) at = (at + 1) & mask;
+    m->idx[at] = i + 1;
+  }
+}
+// Copies keep every entry in its place, so a position found before is still right after.
+static NOINLINE @M *@M_copy(Proc *p, @M *m) {
+  @M *n = @M_new(p);
+  if (m->cap) {
+    @M_table(p, n, m->cap);
+    memcpy(n->e, m->e, @M_bytes(m->cap));
+    n->used = m->used;
+    n->len = m->len;
+    for (int64_t i = 0; i < n->used; i++) if (!@M_dead(n, i)) { ret_@K(n->e[i].k); ret_@V(n->e[i].v); }
+  }
+  m->rc--;
+  return n;
+}
+static int64_t @M_slot(Proc *p, @M *m, @KT k, bool *fresh) {
+  if (@M_again(m, k)) { *fresh = false; return m->last_at; }
+  uint32_t h = hash_@K(k);
+  int64_t i = @M_probe(m, k, h);
+  *fresh = i < 0;
+  if (i >= 0) return i;
+  if (m->used == m->cap) @M_rebuild(p, m, !m->cap ? 4 : m->len > m->cap / 2 ? m->cap * 2 : m->cap);
+  ret_@K(k);
+  return @M_add(m, k, h);
+}
+static @M *@M_unset(Proc *p, @M *m, @KT k) {
+  int64_t i = @M_find(m, k);
+  if (i < 0) return m;
+  if (m->rc != 1) m = @M_copy(p, m);
+  @M_ent *e = &m->e[i];
+  @M_bits(m)[i / 64] |= (uint64_t)1 << (i % 64);
+  m->len--;
+  rel_@K(p, e->k);
+  rel_@V(p, e->v);
+  return m;
+}
+// The order of the entries does not matter.
+static bool eq_@M(Proc *p, @M *a, @M *b) {
+  if (a == b) return true;
+  if (a->len != b->len) return false;
+  FAR_EQ(@M, a, b)
+  for (int64_t i = 0; i < a->used; i++) {
+    if (@M_dead(a, i)) continue;
+    int64_t k = @M_find(b, a->e[i].k);
+    if (k < 0 || !eq_@V(p, a->e[i].v, b->e[k].v)) return false;
+  }
+  return true;
+}
+static void enc_@M(Proc *p, @M *m) {
+  FAR_ENC(@M, m)
+  enc_int(p, m->len);
+  for (int64_t i = 0; i < m->used; i++) if (!@M_dead(m, i)) { enc_@K(p, m->e[i].k); enc_@V(p, m->e[i].v); }
+}
+static @M *dec_@M(Proc *p) {
+  FAR_DEC(@M)
+  @M *m = @M_new(p);
+  for (int64_t n = dec_int(p); n > 0; n--) {
+    @KT k = dec_@K(p);
+    bool fresh;
+    int64_t i = @M_slot(p, m, k, &fresh);
+    rel_@K(p, k);
+    m->e[i].v = dec_@V(p);
+  }
+  return m;
+}

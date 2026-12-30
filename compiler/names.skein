@@ -1,0 +1,341 @@
+// Namespaces: finds out which declaration each name stands for, and puts its full name there, such as `Geo\Circle`.
+// After this the rest of the compiler does not have to know about `namespace` and `use`.
+import "ast.skein";
+import "parser.skein";
+
+const BUILTINS = " count strlen intdiv sqrt floor abs min max intval floatval parse_int substr str_contains str_repeat strtoupper strtolower explode implode isset time_ms sleep_ms send self monitor panic exit assert kill link own ord chr parse_float pow exp log sin cos tan atan2 random_int unix_time ";
+function is_builtin(string $name): bool { return str_contains(BUILTINS, " $name "); }
+
+struct Sym { int $pos; bool $private; }
+struct NameTable {
+    array<Unit> $units;
+    int $std_end;
+    // All declarations by their kind and full names, except for the functions of `std.skein`, which a program can have as well.
+    array<string, Sym> $syms;
+    array<string, bool> $std;
+    // What `use` gives a name to, for each file.
+    array<array<string, string>> $uses;
+    array<Error> $errors;
+    // Where the code is that is being looked at:
+    int $unit;
+    array<string> $generics;
+    // What was found there, by kind and name.
+    array<string, string> $found;
+
+    function ns(): string { return $this->units[$this->unit]->ns; }
+    function has(int $kind, string $name): ?string { return isset($this->syms["$kind:$name"]) ? $name : null; }
+    function allowed(int $kind, string $name, int $pos): bool {
+        $s = $this->syms["$kind:$name"];
+        return !$s->private || visible($this->units, $s->pos, $pos);
+    }
+    function from_std(int $kind, string $name): ?string {
+        if ($kind != FUNC || !isset($this->std[$name])) { return null; }
+        return $this->has($kind, $name) != null ? "\\$name" : $name;
+    }
+    // The full name of what `$name` stands for in this file. A function of `std.skein` starts with `\` if the program
+    // has one with the same name, which is not meant here.
+    function look(int $kind, string $name): ?string {
+        $u = $this->units[$this->unit];
+        if (str_starts_with($name, "\\")) {
+            $n = substr($name, 1, strlen($name));
+            if ($kind == FUNC && is_builtin($n)) { return $n; }
+            return $this->has($kind, $n) ?? $this->from_std($kind, $n);
+        }
+        $cut = strpos($name, "\\");
+        if ($cut != null) {
+            // Starting from a name that `use` gave, from this namespace, or from the top.
+            $used = $this->uses[$this->unit][substr($name, 0, $cut)] ?? "";
+            if ($used != "") {
+                $n = $this->has($kind, $used . substr($name, $cut, strlen($name)));
+                if ($n != null) { return $n; }
+            }
+            return $this->has($kind, full($u->ns, $name)) ?? $this->has($kind, $name);
+        }
+        $used = $this->uses[$this->unit][$name] ?? "";
+        if ($used != "" && $this->has($kind, $used) != null) { return $used; }
+        if ($u->ns != "") {
+            $n = $this->has($kind, full($u->ns, $name));
+            if ($n != null) { return $n; }
+        }
+        if ($u->ns == "" && $u->origin != "std") { return $this->has($kind, $name) ?? $this->from_std($kind, $name); }
+        // Everywhere else only the standard library is there without a namespace.
+        $n = $this->from_std($kind, $name);
+        if ($n != null || $this->has($kind, $name) == null) { return $n; }
+        $pos = $this->syms["$kind:$name"]->pos;
+        return $pos < $this->std_end || $this->units[unit_at($this->units, $pos)]->origin == "std" ? $name : null;
+    }
+}
+function full(string $ns, string $name): string { return $ns == "" ? $name : "$ns\\$name"; }
+function unit_at(array<Unit> $units, int $pos): int {
+    $i = count($units) - 1;
+    while ($i > 0 && $units[$i]->start > $pos) { $i--; }
+    return $i;
+}
+// Whether code at `$pos` can use what is private at `$owner`: code of the same namespace, or of one inside of it.
+// A file without a namespace keeps such things to itself.
+function visible(array<Unit> $units, int $owner, int $pos): bool {
+    $a = unit_at($units, $owner);
+    $b = unit_at($units, $pos);
+    $ns = $units[$a]->ns;
+    return $a == $b || $ns != "" && ($units[$b]->ns == $ns || str_starts_with($units[$b]->ns, "$ns\\"));
+}
+// For whom something is that is private at `$owner`.
+function owner(array<Unit> $units, int $owner): string {
+    $ns = $units[unit_at($units, $owner)]->ns;
+    return $ns == "" ? "the file that it is in" : "`$ns`";
+}
+function say(int $kind, string $name): string { return $kind == FUNC ? "function `$name()`" : ($kind == TYPE ? "type `$name`" : "constant `$name`"); }
+
+function wrong(NameTable &$n, int $pos, string $msg) { $n->errors[] = new Error($pos, $msg); }
+function is_private(NameTable &$n, int $kind, string $name, int $pos) {
+    $to = owner($n->units, $n->syms["$kind:$name"]->pos);
+    wrong(&$n, $pos, "the " . say($kind, $name) . " is private to $to");
+}
+
+function resolve(Program &$prog, int $std_end): array<Error> {
+    $n = new NameTable($prog->units, $std_end, [], [], [], [], 0, [], []);
+    owners(&$n);
+    for ($i = 0; $i < count($prog->funcs); $i++) {
+        $f = $prog->funcs[$i];
+        if ($f->pos < $std_end) { $n->std[$f->name] = true; } else { $prog->funcs[$i]->name = declare(&$n, FUNC, $f->name, $f->pos, $f->private); }
+    }
+    for ($i = 0; $i < count($prog->structs); $i++) { $s = $prog->structs[$i]; $prog->structs[$i]->name = declare(&$n, TYPE, $s->name, $s->pos, $s->private); }
+    for ($i = 0; $i < count($prog->enums); $i++) { $s = $prog->enums[$i]; $prog->enums[$i]->name = declare(&$n, TYPE, $s->name, $s->pos, $s->private); }
+    for ($i = 0; $i < count($prog->interfaces); $i++) { $s = $prog->interfaces[$i]; $prog->interfaces[$i]->name = declare(&$n, TYPE, $s->name, $s->pos, $s->private); }
+    for ($i = 0; $i < count($prog->consts); $i++) { $s = $prog->consts[$i]; $prog->consts[$i]->name = declare(&$n, CONST, $s->name, $s->pos, $s->private); }
+    for ($i = 0; $i < count($n->units); $i++) { $u = read_uses(&$n, $i); $n->uses[] = $u; }
+    // `std.skein` only uses its own names.
+    for ($i = 0; $i < count($prog->funcs); $i++) {
+        $f = $prog->funcs[$i];
+        if ($f->pos < $std_end) { continue; }
+        $generics = enter(&$n, $f->generics, $f->pos);
+        $prog->funcs[$i] = resolve_func(&$n, $f) with { generics: $generics };
+    }
+    for ($i = 0; $i < count($prog->structs); $i++) {
+        $s = $prog->structs[$i];
+        if ($s->pos < $std_end) { continue; }
+        $s->generics = enter(&$n, $s->generics, $s->pos);
+        $s->bounds = all_bounds(&$n, $s->bounds, $s->pos);
+        $s->implements = all_types(&$n, $s->implements, $s->pos);
+        $s->fields = all_params(&$n, $s->fields, $s->pos);
+        $s->methods = all_methods(&$n, $s->methods);
+        $prog->structs[$i] = $s;
+    }
+    for ($i = 0; $i < count($prog->enums); $i++) {
+        $e = $prog->enums[$i];
+        if ($e->pos < $std_end) { continue; }
+        $e->generics = enter(&$n, $e->generics, $e->pos);
+        $e->bounds = all_bounds(&$n, $e->bounds, $e->pos);
+        $e->implements = all_types(&$n, $e->implements, $e->pos);
+        $e->methods = all_methods(&$n, $e->methods);
+        array<Case> $cases = [];
+        foreach ($e->cases as $c) { $fields = all_params(&$n, $c->fields, $e->pos); $cases[] = new Case($c->name, $fields); }
+        $e->cases = $cases;
+        $prog->enums[$i] = $e;
+    }
+    for ($i = 0; $i < count($prog->interfaces); $i++) {
+        $s = $prog->interfaces[$i];
+        if ($s->pos < $std_end) { continue; }
+        $s->generics = enter(&$n, $s->generics, $s->pos);
+        $s->bounds = all_bounds(&$n, $s->bounds, $s->pos);
+        $s->extends = all_types(&$n, $s->extends, $s->pos);
+        $s->methods = all_methods(&$n, $s->methods);
+        $prog->interfaces[$i] = $s;
+    }
+    for ($i = 0; $i < count($prog->consts); $i++) {
+        $c = $prog->consts[$i];
+        if ($c->pos < $std_end) { continue; }
+        enter(&$n, [], $c->pos);
+        array<Node> $nodes = [];
+        visit($c->value, &$nodes);
+        look_at(&$n, $nodes);
+        $prog->consts[$i]->value = change($c->value, changes($n));
+    }
+    // The program starts in the file that was given.
+    $main = count($n->units) > 1 ? full($n->units[1]->ns, "main") : "main";
+    $prog->main = $n->has(FUNC, $main) ?? "main";
+    return $n->errors;
+}
+// The first part of a namespace belongs to one package, so that no other can get at what is private in it.
+function owners(NameTable &$n) {
+    array<string, Unit> $roots = [];
+    foreach ($n->units as $u) {
+        if ($u->ns == "") { continue; }
+        $root = explode("\\", $u->ns)[0];
+        $first = $roots[$root] ?? $u;
+        $roots[$root] = $first;
+        if ($first->origin != $u->origin) {
+            // The program is told that a package has the name, whichever came first.
+            $at = $first->origin == "" ? $first : $u;
+            $of = $first->origin == "" ? $u : $first;
+            wrong(&$n, $at->ns_pos, "the namespace `$root` belongs to the package `{$of->origin}`, so choose another name");
+            return;
+        }
+    }
+}
+function declare(NameTable &$n, int $kind, string $name, int $pos, bool $private): string {
+    $name = full($n->units[unit_at($n->units, $pos)]->ns, $name);
+    // If it is there twice, that is reported later.
+    if (!isset($n->syms["$kind:$name"])) { $n->syms["$kind:$name"] = new Sym($pos, $private); }
+    return $name;
+}
+function read_uses(NameTable &$n, int $unit): array<string, string> {
+    array<string, string> $out = [];
+    $u = $n->units[$unit];
+    foreach ($u->uses as $use) {
+        $path = ltrim($use->path, "\\");
+        $name = $use->name;
+        $found = array_filter([FUNC, TYPE, CONST], fn($k) => $n->has($k, $path) != null);
+        if (count($found) == 0 && !array_any($n->units, fn($u) => $u->ns == $path || str_starts_with($u->ns, "$path\\"))) {
+            wrong(&$n, $use->pos, "there is no `$path` (the file it is in has to be there with `import`)");
+            continue;
+        }
+        $hidden = array_filter($found, fn($k) => !$n->allowed($k, $path, $use->pos));
+        if (count($hidden) > 0) {
+            is_private(&$n, $hidden[0], $path, $use->pos);
+            continue;
+        }
+        $own = full($u->ns, $name);
+        if ($own != $path && array_any($found, fn($k) => $n->has($k, $own) != null)) {
+            wrong(&$n, $use->pos, "`$name` is something else here already: write `use $path as ...;`");
+            continue;
+        }
+        if (isset($out[$name])) { wrong(&$n, $use->pos, "`$name` is something else here already: write `use $path as ...;`"); }
+        $out[$name] = $path;
+    }
+    return $out;
+}
+// Goes to a declaration with these type parameters. In a namespace they get a name that no type can have, so
+// that a `T` in a package has nothing to do with a type `T` of the program.
+function enter(NameTable &$n, array<string> $generics, int $pos): array<string> {
+    $n->unit = unit_at($n->units, $pos);
+    $n->generics = $generics;
+    $n->found = [];
+    $ns = $n->ns();
+    if ($ns == "") { return $generics; }
+    foreach ($generics as $g) {
+        if ($n->has(TYPE, full($ns, $g)) != null) { wrong(&$n, $pos, "`$g` is a type already, so choose another name for the type parameter"); }
+    }
+    return array_map(fn($g) => "$g'", $generics);
+}
+function all_types(NameTable &$n, array<Ty> $all, int $pos): array<Ty> {
+    foreach ($all as $t) { look_at_type(&$n, $t, $pos); }
+    $c = changes($n);
+    return array_map(fn($t) => $c->ty($t), $all);
+}
+function all_bounds(NameTable &$n, array<array<Ty>> $all, int $pos): array<array<Ty>> {
+    array<array<Ty>> $out = [];
+    foreach ($all as $b) { $t = all_types(&$n, $b, $pos); $out[] = $t; }
+    return $out;
+}
+function all_params(NameTable &$n, array<Param> $all, int $pos): array<Param> {
+    foreach ($all as $p) { look_at_type(&$n, $p->ty, $pos); }
+    $c = changes($n);
+    return array_map(fn($p) => new Param($c->ty($p->ty), $p->name), $all);
+}
+function all_methods(NameTable &$n, array<Func> $all): array<Func> {
+    array<Func> $out = [];
+    foreach ($all as $f) { $f = resolve_func(&$n, $f); $out[] = $f; }
+    return $out;
+}
+function resolve_func(NameTable &$n, Func $f): Func {
+    foreach ($f->bounds as $b) { foreach ($b as $t) { look_at_type(&$n, $t, $f->pos); } }
+    foreach ($f->params as $p) { look_at_type(&$n, $p->ty, $f->pos); }
+    look_at_type(&$n, $f->ret, $f->pos);
+    $receives = $f->receives;
+    if ($receives != null) { look_at_type(&$n, $receives, $f->pos); }
+    array<Node> $nodes = [];
+    visit_each($f->defaults, &$nodes);
+    visit_all($f->body, &$nodes);
+    look_at(&$n, $nodes);
+    $c = changes($n);
+    return $f with {
+        bounds: array_map(fn($b) => array_map(fn($t) => $c->ty($t), $b), $f->bounds), params: array_map(fn($p) => new Param($c->ty($p->ty), $p->name), $f->params),
+        ret: $c->ty($f->ret), receives: opt_ty($receives, $c->ty), defaults: change_each($f->defaults, $c), body: change_all($f->body, $c),
+    };
+}
+// What was found, put in place of the names.
+function changes(NameTable $n): Change {
+    $found = $n->found;
+    $generics = $n->generics;
+    $inside = $n->ns() != "";
+    return new Change(fn(Ty $t): Ty => full_type($t, $found, $generics, $inside), fn(int $kind, string $name): string => $found["$kind:$name"] ?? $name,
+        fn(string $case, ?string $now): ?string => $found["m:$case"] ?? null);
+}
+function full_type(Ty $t, array<string, string> $found, array<string> $generics, bool $inside): Ty {
+    return match ($t) {
+        Named($n, $a) => Ty::Named(in_array($n, $generics) ? ($inside ? "$n'" : $n) : ($found["1:$n"] ?? $n), array_map(fn($t) => full_type($t, $found, $generics, $inside), $a)),
+        Arr($t) => Ty::Arr(full_type($t, $found, $generics, $inside)),
+        Opt($t) => Ty::Opt(full_type($t, $found, $generics, $inside)),
+        Ty::Pid($t) => Ty::Pid(full_type($t, $found, $generics, $inside)),
+        Ref($t) => Ty::Ref(full_type($t, $found, $generics, $inside)),
+        Map($k, $v) => Ty::Map(full_type($k, $found, $generics, $inside), full_type($v, $found, $generics, $inside)),
+        Fn($p, $r) => Ty::Fn(array_map(fn($t) => full_type($t, $found, $generics, $inside), $p), full_type($r, $found, $generics, $inside)),
+        default => $t,
+    };
+}
+function look_at(NameTable &$n, array<Node> $nodes) {
+    foreach ($nodes as $x) {
+        match ($x) {
+            Type($t, $pos) => { look_at_type(&$n, $t, $pos); }
+            Name($kind, $name, $pos) => {
+                if ($kind == TYPE && $name == "self") { continue; } // the struct that it is in
+                // `Geo\Point::origin()`: a static method is found by its type.
+                $cut = $kind == FUNC ? strpos($name, "::") : null;
+                if ($cut != null) {
+                    $of = substr($name, 0, $cut);
+                    if ($of == "self") { continue; }
+                    $to = find_name(&$n, TYPE, $of, $pos);
+                    if ($to != null) { $n->found["$kind:$name"] = $to . substr($name, $cut, strlen($name)); }
+                    continue;
+                }
+                $to = find_name(&$n, $kind, $name, $pos);
+                if ($to != null) { $n->found["$kind:$name"] = $to; }
+            }
+            // `MAX` in a `match` can be a case or a constant, which depends on what is matched.
+            Maybe($name) => {
+                $to = $n->look(CONST, $name);
+                if ($to != null) { if ($n->allowed(CONST, $to, $n->units[$n->unit]->start)) { $n->found["m:$name"] = $to; } }
+            }
+            default => {}
+        }
+    }
+}
+function look_at_type(NameTable &$n, Ty $t, int $pos) {
+    match ($t) {
+        Named($name, $args) => {
+            if ($name == "self") { return; }
+            if (!in_array($name, $n->generics)) {
+                $to = find_name(&$n, TYPE, $name, $pos);
+                if ($to != null) { $n->found["1:$name"] = $to; }
+            }
+            foreach ($args as $a) { look_at_type(&$n, $a, $pos); }
+        }
+        Arr($t) => { look_at_type(&$n, $t, $pos); }
+        Opt($t) => { look_at_type(&$n, $t, $pos); }
+        Ty::Pid($t) => { look_at_type(&$n, $t, $pos); }
+        Ref($t) => { look_at_type(&$n, $t, $pos); }
+        Map($k, $v) => { look_at_type(&$n, $k, $pos); look_at_type(&$n, $v, $pos); }
+        Fn($p, $r) => { foreach ($p as $a) { look_at_type(&$n, $a, $pos); } look_at_type(&$n, $r, $pos); }
+        default => {}
+    }
+}
+function find_name(NameTable &$n, int $kind, string $name, int $pos): ?string {
+    $to = $n->look($kind, $name);
+    if ($to != null) {
+        if ($n->has($kind, $to) != null && !$n->allowed($kind, $to, $pos)) { is_private(&$n, $kind, $to, $pos); }
+        return $to;
+    }
+    if ($kind == FUNC && (is_builtin($name) || str_starts_with($name, "__"))) { return null; }
+    // There is none. If something in another place has this name, that may have been meant.
+    $others = array_filter(array_keys($n->syms), fn($k) => str_starts_with($k, "$kind:") && last(substr($k, 2, strlen($k))) == last($name) && $n->allowed($kind, substr($k, 2, strlen($k)), $pos));
+    $others = sort($others);
+    $what = say($kind, $name);
+    if (count($others) > 0) {
+        $o = substr($others[0], 2, strlen($others[0]));
+        wrong(&$n, $pos, str_contains($o, "\\") ? "there is no $what here: write `$o`, or put `use $o;` at the top of the file" : "there is no $what here: write `\\$o` for the one that is not in a namespace");
+    } elseif (str_contains($name, "\\")) {
+        wrong(&$n, $pos, "there is no $what");
+    }
+    return null; // reported later, together with the other mistakes
+}

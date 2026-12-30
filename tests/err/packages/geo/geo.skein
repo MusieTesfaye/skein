@@ -1,0 +1,8 @@
+namespace Geo;
+struct Point { int $x; private int $y; private function hidden(): int { return $this->y; } }
+function point(): Point { return new Point(1, 2); }
+function area(): int { return 1; }
+private function helper(): int { return 1; }
+private struct Secret { int $x; }
+private const KEY = 5;
+function calls_out(): int { return 1; }

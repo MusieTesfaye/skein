@@ -1,0 +1,2 @@
+// Hashes 10 MB with FNV-1a in 64 bits.
+function main() { $s = str_repeat("systems programming!", 500000); u64 $h = 0xcbf29ce484222325; for ($i = 0; $i < strlen($s); $i++) { $h = ($h ^ ord($s, $i)) *% 1099511628211; } echo wrap_int($h), "\n"; }

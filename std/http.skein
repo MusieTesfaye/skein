@@ -1,0 +1,185 @@
+// HTTP/1.1, over plain connections. There is no HTTPS: put a server in front that does it.
+
+struct Request {
+    string $method;
+    string $path;
+    // The part after the `?`.
+    string $query;
+    // `HTTP/1.1` or `HTTP/1.0`.
+    string $version;
+    // Names are in lower case.
+    array<string, string> $headers;
+    string $body;
+}
+struct Response { int $status; array<string, string> $headers; string $body; }
+
+struct HttpLimits { int $head; int $body; int $timeout_ms; }
+
+function http_text(string $body, int $status = 200): Response {
+    return new Response(status: $status, headers: ["content-type" => "text/plain; charset=utf-8"], body: $body);
+}
+function http_html(string $body, int $status = 200): Response {
+    return new Response(status: $status, headers: ["content-type" => "text/html; charset=utf-8"], body: $body);
+}
+// Makes text safe to put into HTML.
+function html_escape(string $text): string {
+    return str_replace("'", "&#39;", str_replace("\"", "&quot;", str_replace(">", "&gt;", str_replace("<", "&lt;", str_replace("&", "&amp;", $text)))));
+}
+function http_reason(int $status): string {
+    return match ($status) {
+        200 => "OK", 201 => "Created", 204 => "No Content", 301 => "Moved Permanently", 302 => "Found",
+        304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 413 => "Content Too Large", 431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable", default => "Status",
+    };
+}
+
+// Answers requests until the server is closed. Each connection has a process of its own, so a handler that crashes
+// takes down only the connection it was for.
+function http_serve(Server $server, fn(Request): Response $handler, HttpLimits $limits = new HttpLimits(head: 16384, body: 1048576, timeout_ms: 30000)) {
+    while (true) {
+        match ($server->accept()) {
+            Ok($socket) => { spawn http_connection($socket, $handler, $limits); }
+            Err($e) => {
+                if ($e == "the socket is closed") { return; }
+                sleep_ms(50);
+            }
+        }
+    }
+}
+function http_connection(Socket $socket, fn(Request): Response $handler, HttpLimits $limits) {
+    $socket->take();
+    $data = "";
+    while (true) {
+        // The first line and the headers.
+        $end = strpos($data, "\r\n\r\n");
+        while ($end == null) {
+            if (strlen($data) > $limits->head) { http_refuse($socket, 431); return; }
+            $more = match ($socket->read(65536, $limits->timeout_ms)) { Ok($d) => $d, Err($e) => "" };
+            if ($more == "") { return; }
+            $from = max(0, strlen($data) - 3);
+            $data .= $more;
+            $end = strpos($data, "\r\n\r\n", $from);
+        }
+        if ($end > $limits->head) { http_refuse($socket, 431); return; }
+        $read = http_parse_head(substr($data, 0, $end));
+        if (!is_ok($read)) {
+            http_refuse($socket, match ($read) { Ok($r) => 500, Err($status) => $status });
+            return;
+        }
+        $request = unwrap($read);
+        $data = substr($data, $end + 4, strlen($data));
+
+        $length = parse_int($request->headers["content-length"] ?? "0") ?? 0;
+        if ($length > $limits->body) { http_refuse($socket, 413); return; }
+        if ($length > strlen($data) && strtolower($request->headers["expect"] ?? "") == "100-continue") {
+            $socket->write("HTTP/1.1 100 Continue\r\n\r\n", $limits->timeout_ms);
+        }
+        while (strlen($data) < $length) {
+            $more = match ($socket->read(65536, $limits->timeout_ms)) { Ok($d) => $d, Err($e) => "" };
+            if ($more == "") { return; }
+            $data .= $more;
+        }
+        $request->body = substr($data, 0, $length);
+        $data = substr($data, $length, strlen($data));
+
+        $wish = strtolower($request->headers["connection"] ?? "");
+        $keep = $request->version == "HTTP/1.1" ? !str_contains($wish, "close") : str_contains($wish, "keep-alive");
+        $response = $handler($request);
+        $out = http_format($response, $keep, $request->method == "HEAD");
+        $sent = match ($socket->write($out, $limits->timeout_ms)) { Ok($v) => true, Err($e) => false };
+        if (!$sent || !$keep) { return; }
+    }
+}
+function http_refuse(Socket $socket, int $status) {
+    $socket->write(http_format(http_text(http_reason($status) . "\n", $status), false, false), 5000);
+}
+function http_format(Response $response, bool $keep, bool $head_only): string {
+    $status = $response->status;
+    $out = "HTTP/1.1 $status " . http_reason($status) . "\r\n";
+    foreach ($response->headers as $name => $value) {
+        // A line break would let a value add headers of its own.
+        if (!http_is_token($name) || str_contains($value, "\n") || str_contains($value, "\r") || str_contains($value, chr(0))) {
+            panic("a header has characters that are not allowed: " . $name);
+        }
+        $lower = strtolower($name);
+        if ($lower != "content-length" && $lower != "connection") { $out .= "$name: $value\r\n"; }
+    }
+    $body = $response->body;
+    if ($status != 204 && $status != 304) { $out .= "content-length: " . strlen($body) . "\r\n"; }
+    else { $body = ""; }
+    // Said in both cases, since HTTP/1.0 closes unless told otherwise.
+    $out .= $keep ? "connection: keep-alive\r\n" : "connection: close\r\n";
+    $out .= "\r\n";
+    if (!$head_only) { $out .= $body; }
+    return $out;
+}
+// Reads the first line and the headers. What two servers could understand in different ways is refused, since that
+// is how one request gets hidden inside another.
+function http_parse_head(string $head): Result<Request, int> {
+    $lines = explode("\r\n", $head);
+    $first = explode(" ", $lines[0]);
+    if (count($first) != 3 || !http_is_token($first[0]) || !str_starts_with($first[1], "/")) { return Result::Err(400); }
+    if ($first[2] != "HTTP/1.1" && $first[2] != "HTTP/1.0") { return Result::Err(400); }
+    array<string, string> $headers = [];
+    for ($i = 1; $i < count($lines); $i++) {
+        $line = $lines[$i];
+        $colon = strpos($line, ":");
+        if ($colon == null || str_contains($line, "\n") || str_contains($line, "\r") || str_contains($line, chr(0))) { return Result::Err(400); }
+        $name = strtolower(substr($line, 0, $colon));
+        $value = trim(substr($line, $colon + 1, strlen($line)), " \t");
+        if (!http_is_token($name)) { return Result::Err(400); }
+        if (isset($headers[$name])) {
+            if ($name == "content-length" || $name == "host") { return Result::Err(400); }
+            $value = $headers[$name] . ($name == "cookie" ? "; " : ", ") . $value;
+        }
+        $headers[$name] = $value;
+    }
+    if (!isset($headers["host"]) && $first[2] == "HTTP/1.1") { return Result::Err(400); }
+    if (isset($headers["transfer-encoding"])) { return Result::Err(501); }
+    $length = $headers["content-length"] ?? "0";
+    if ($length == "" || strlen($length) > 15 || trim($length, "0123456789") != "") { return Result::Err(400); }
+    $at = strpos($first[1], "?") ?? strlen($first[1]);
+    return Result::Ok(new Request(method: $first[0], path: substr($first[1], 0, $at),
+        query: substr($first[1], $at + 1, strlen($first[1])), version: $first[2], headers: $headers, body: ""));
+}
+function http_is_token(string $s): bool {
+    return $s != "" && trim($s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.!#$%&'*+^`|~") == "";
+}
+
+// Asks a server for something, such as `http_request($net, "GET", "http://example.com/")`.
+function http_request(Net $net, string $method, string $url, string $body = "", int $timeout_ms = 30000): Result<Response, string> {
+    if (!str_starts_with($url, "http://")) { return Result::Err("only http:// addresses are possible"); }
+    if (!http_is_token($method) || str_contains($url, " ") || str_contains($url, "\n") || str_contains($url, "\r")) { return Result::Err("this is not a request that can be sent"); }
+    $rest = substr($url, 7, strlen($url));
+    $slash = strpos($rest, "/") ?? strlen($rest);
+    $place = substr($rest, 0, $slash);
+    $path = $slash < strlen($rest) ? substr($rest, $slash, strlen($rest)) : "/";
+    $colon = strpos($place, ":") ?? strlen($place);
+    $port = $colon < strlen($place) ? parse_int(substr($place, $colon + 1, strlen($place))) ?? 0 : 80;
+    $socket = try $net->connect(substr($place, 0, $colon), $port, $timeout_ms);
+    // As HTTP/1.0, so that the answer simply ends when the connection does.
+    $sent = try $socket->write("$method $path HTTP/1.0\r\nhost: $place\r\ncontent-length: " . strlen($body) . "\r\n\r\n" . $body, $timeout_ms);
+    $data = "";
+    while (true) {
+        $more = try $socket->read(65536, $timeout_ms);
+        if ($more == "") { break; }
+        $data .= $more;
+        if (strlen($data) > 67108864) { $socket->close(); return Result::Err("the answer is longer than 64 MB"); }
+    }
+    $socket->close();
+    $end = strpos($data, "\r\n\r\n");
+    if ($end == null) { return Result::Err("the answer is not HTTP"); }
+    $lines = explode("\r\n", substr($data, 0, $end));
+    $status = parse_int(substr($lines[0], 9, 3));
+    if ($status == null || !str_starts_with($lines[0], "HTTP/1.")) { return Result::Err("the answer is not HTTP"); }
+    array<string, string> $headers = [];
+    foreach (array_slice($lines, 1) as $line) {
+        $at = strpos($line, ":") ?? strlen($line);
+        $headers[strtolower(substr($line, 0, $at))] = trim(substr($line, $at + 1, strlen($line)));
+    }
+    $content = substr($data, $end + 4, strlen($data));
+    $length = parse_int($headers["content-length"] ?? "") ?? strlen($content);
+    if ($method != "HEAD" && strlen($content) < $length) { return Result::Err("the answer was cut off"); }
+    return Result::Ok(new Response(status: $status, headers: $headers, body: $content));
+}

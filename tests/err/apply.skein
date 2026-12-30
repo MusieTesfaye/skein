@@ -1,0 +1,1 @@
+function main() { $x = 1; $x(2); } // error: int is not a function

@@ -1,0 +1,2 @@
+export function write(int $x): int { return $x; } // error: `write` cannot be the name of a function for C: it is in use there
+function main() {}

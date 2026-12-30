@@ -1,0 +1,6 @@
+extern "c" { type T free free; function m(u64 $n): T = "malloc"; }
+function r() receives fn(): bool { sleep_ms(50); }
+function main() {
+    $t = m(8);
+    send(spawn r(), fn() => $t == $t);
+} // crash: a `T` is a pointer from C and belongs to one process

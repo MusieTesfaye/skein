@@ -1,0 +1,1 @@
+function f(int $n): int { $g = fn(int $x) => f($x - 1); return $g($n) + 1; } function main() { echo f(1); } // crash: too much recursion

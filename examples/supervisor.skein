@@ -1,0 +1,37 @@
+// A worker crashes on bad input. The supervisor sees it end and starts a new one.
+enum Event {
+    case Done(string $job, int $result);
+    case WorkerEnded(string $job);
+}
+
+function worker(string $job, int $divisor, Pid<Event> $boss) {
+    send($boss, Event::Done($job, intdiv(100, $divisor)));
+}
+
+function start(string $job, int $divisor) receives Event {
+    $pid = spawn worker($job, $divisor, self());
+    monitor($pid, Event::WorkerEnded($job));
+}
+
+function main() receives Event {
+    array<string, int> $results = [];
+    array<string, int> $tries = [];
+    foreach (["a" => 5, "b" => 0, "c" => 20] as $job => $divisor) {
+        start($job, $divisor);
+    }
+    while (count($results) < 3) {
+        receive {
+            Done($job, $result) => { $results[$job] = $result; }
+            WorkerEnded($job) => {
+                if (!isset($results[$job])) {
+                    $tries[$job] = ($tries[$job] ?? 0) + 1;
+                    echo "$job crashed, trying again\n";
+                    start($job, 1);
+                }
+            }
+        }
+    }
+    foreach (["a", "b", "c"] as $job) {
+        echo "$job = {$results[$job]}\n";
+    }
+}

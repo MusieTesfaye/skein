@@ -1,0 +1,4 @@
+function one(): int { return 1; }
+function main() { $f = async one(); echo await $f, "\n"; echo await $f, "\n"; }
+// crash: the result of this was taken already
+// out: 1

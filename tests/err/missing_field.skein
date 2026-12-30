@@ -1,0 +1,1 @@
+struct S { int $x; } function main() { $s = new S(); } // error: is missing

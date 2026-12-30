@@ -1,0 +1,3 @@
+struct P { int $x; }
+extern "c" { function f(P $x); } // error: `P` means nothing in C
+function main() {}

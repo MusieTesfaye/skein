@@ -1,0 +1,1 @@
+function big<T>(T $a, T $b): bool { return $a > $b; } function main() { echo big([1], [2]); } // error: cannot

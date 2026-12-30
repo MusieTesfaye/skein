@@ -1,0 +1,1 @@
+function p() receives int {} function main() receives string { p(); } // error: receives int messages

@@ -1,0 +1,1 @@
+function main() { $s = "abc"; echo $s[3]; } // crash: the string has no character at this place

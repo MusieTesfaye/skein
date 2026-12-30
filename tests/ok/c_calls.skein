@@ -1,0 +1,74 @@
+// Calls into libc and into a file in C, and pointers that are freed with what holds them.
+extern "c", "m" {
+    function c_len(string $s): u64 = "strlen";
+    function c_abs(i32 $x): i32 = "abs";
+    function hypot(f64 $x, f64 $y): f64;
+    function getenv(string $name): ?string;
+}
+extern "c_calls.c" {
+    private type Counter free counter_free;
+    private function counter_new(i32 $start): Counter;
+    function try_counter(i32 $start): ?Counter = "counter_new";
+    function counter_add(Counter $c, i64 $by): i64;
+    function counters_open(): i32;
+    function is_null(?Counter $c): i32;
+    function same(Counter $a, Counter $b): bool;
+    function small(i8 $a, u8 $b, i16 $c, u16 $d, u32 $e, u64 $f): i8;
+    function half(f32 $x, f64 $y): f32;
+    function flip(bool $b): bool;
+    function greet(?string $name): string;
+    function nothing(): ?string;
+    function zeros(bytes $d, u64 $n): u32;
+    function deep(i64 $n): i64;
+    function many(i64 $a, i64 $b, i64 $c, i64 $d, i64 $e, i64 $f, i64 $g, i64 $h, f64 $i): i64;
+}
+
+// What a package would do: C stays inside of it.
+struct Sum {
+    private Counter $c;
+    function add(int $x): int { return counter_add($this->c, $x); }
+}
+function sum(int $start): Sum { return new Sum(counter_new($start)); }
+
+function busy(int $id) {
+    $all = [sum($id), sum(1)];
+    for ($i = 0; $i < 200; $i++) { $all[] = sum($i); $all[$i % 2]->add($i); }
+    if ($id % 3 == 0) { while (true) { $all[0]->add(1); } }
+}
+
+function main() {
+    echo c_len("four"), " ", c_abs(-5), " ", hypot(3.0, 4.0), " ", getenv("SKEIN_NOT_SET") ?? "not set", "\n";
+    $s = sum(10);
+    $t = $s;
+    $s->add(5);
+    echo $t->add(1), " open ", counters_open(), "\n";
+    echo is_null(null), is_null(counter_new(1)), " open ", counters_open(), "\n";
+    $c = counter_new(3);
+    $d = counter_new(3);
+    echo $c == $c ? "same" : "other", " ", $c == $d ? "same" : "other", " ", same($c, $c) ? "yes" : "no", "\n";
+    echo try_counter(-1) == null ? "null" : "one", " ", try_counter(1) == null ? "null" : "one", "\n";
+    echo small(-1, 255, -300, 40, 5, 6), " ", half(3.0, 0.5), " ", flip(true) ? "true" : "false", "\n";
+    $name = "wor" . "ld";
+    echo greet($name), ", ", greet(null), ", ", nothing() ?? "nothing", "\n";
+    for ($i = 0; $i < 40; $i++) { $x = str_repeat("x", $i); if (c_len($x) != $i) { echo "wrong at $i\n"; } }
+    echo zeros("a\0b\0", 4), " ", deep(2000), " ", many(1, 1, 1, 1, 1, 1, 1, 1, 4.0), "\n";
+    $f = fn(int $x) => c_abs($x);
+    echo implode(",", array_map(fn($x) => "" . $f($x), [-1, 2, -3])), "\n";
+    $before = counters_open();
+    array<Pid<void>> $pids = [];
+    for ($i = 0; $i < 30; $i++) { $p = spawn busy($i); if ($i % 3 == 0) { $pids[] = $p; } }
+    sleep_ms(100);
+    foreach ($pids as $p) { kill($p); }
+    for ($i = 0; $i < 100 && counters_open() != $before; $i++) { sleep_ms(10); }
+    echo "left open ", counters_open() - $before, "\n";
+}
+// out: 4 5 5 not set
+// out: 16 open 1
+// out: 10 open 1
+// out: same other yes
+// out: null one
+// out: 5 1.5 false
+// out: hello world, hello nobody, nothing
+// out: 2 2000 40
+// out: 1,2,3
+// out: left open 0

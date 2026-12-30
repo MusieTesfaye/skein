@@ -1,0 +1,374 @@
+// The functions that are built in, in C.
+import "types.skein";
+import "calls.skein";
+
+const EXPLODE = embed("../src/explode.c.in");
+
+// Sorts an array of numbers or texts from one place into another, or into the same.
+function sort_code(Ty $list, string $from, string $to, string $len): string {
+    $t = item_type($list) ?? Ty::Void;
+    if ($t == Ty::Str) { return "sort_strings(p, $from, $to, $len);"; }
+    return "sort_numbers(p, $from, $to, $len, " . ($t == Ty::Float ? "true" : "false") . ");";
+}
+
+struct Simple { array<Ty> $types; Ty $ret; string $code; }
+function maybe_str(): Ty { return Ty::Opt(Ty::Str); }
+// The simple ones: the types they take, what they return, and the C for it.
+function simple_builtin(string $name): ?Simple {
+    match ($name) {
+        "strlen" => return new Simple([Ty::Str], Ty::Int, "@0->len"),
+        "sqrt" => return new Simple([Ty::Float], Ty::Float, "sqrt(@0)"),
+        "floor" => return new Simple([Ty::Float], Ty::Float, "floor(@0)"),
+        "intval" => return new Simple([Ty::Float], Ty::Int, "rt_intval(p, @L, @0)"),
+        "floatval" => return new Simple([Ty::Int], Ty::Float, "(double)@0"),
+        "substr" => return new Simple([Ty::Str, Ty::Int, Ty::Int], Ty::Str, "rt_substr(p, @0, @1, @2)"),
+        "str_contains" => return new Simple([Ty::Str, Ty::Str], Ty::Bool, "(rt_find(p, @0->d, @0->len, @1) != NULL)"),
+        "str_repeat" => return new Simple([Ty::Str, Ty::Int], Ty::Str, "rt_repeat(p, @L, @0, @1)"),
+        "strtoupper" => return new Simple([Ty::Str], Ty::Str, "rt_case(p, @0, 'a', 'z')"),
+        "strtolower" => return new Simple([Ty::Str], Ty::Str, "rt_case(p, @0, 'A', 'Z')"),
+        "explode" => return new Simple([Ty::Str, Ty::Str], Ty::Arr(Ty::Str), "rt_explode(p, @L, @0, @1)"),
+        "implode" => return new Simple([Ty::Str, Ty::Arr(Ty::Str)], Ty::Str, "rt_implode(p, @0, @1)"),
+        "ord" => return new Simple([Ty::Str, Ty::Int], Ty::Int, "rt_ord(p, @L, @0, @1)"),
+        "chr" => return new Simple([Ty::Int], Ty::Str, "rt_chr(p, @L, @0)"),
+        "pow" => return new Simple([Ty::Float, Ty::Float], Ty::Float, "pow(@0, @1)"),
+        "exp" => return new Simple([Ty::Float], Ty::Float, "exp(@0)"),
+        "log" => return new Simple([Ty::Float], Ty::Float, "log(@0)"),
+        "sin" => return new Simple([Ty::Float], Ty::Float, "sin(@0)"),
+        "cos" => return new Simple([Ty::Float], Ty::Float, "cos(@0)"),
+        "tan" => return new Simple([Ty::Float], Ty::Float, "tan(@0)"),
+        "atan2" => return new Simple([Ty::Float, Ty::Float], Ty::Float, "atan2(@0, @1)"),
+        "random_int" => return new Simple([Ty::Int, Ty::Int], Ty::Int, "rt_random(p, @L, @0, @1)"),
+        "unix_time" => return new Simple([], Ty::Int, "rt_unix_time(p)"),
+        "__find" => return new Simple([Ty::Str, Ty::Str, Ty::Int], Ty::Int, "rt_find_at(p, @0, @1, @2)"),
+        "__pid" => return new Simple([], Ty::Int, "(int64_t)rt_self(p)"),
+        "__fs" => return new Simple([Ty::Int, Ty::Str, Ty::Str, Ty::Str], maybe_str(), "rt_fs(p, @0, @1, @2, @3)"),
+        "__error" => return new Simple([], Ty::Str, "rt_error(p)"),
+        "__arg" => return new Simple([Ty::Int], maybe_str(), "rt_arg(p, @0)"),
+        "__env" => return new Simple([Ty::Str], maybe_str(), "rt_env(p, @0)"),
+        "__cores" => return new Simple([], Ty::Int, "(int64_t)nworkers"),
+        "__stderr" => return new Simple([Ty::Str], Ty::Void, "rt_stderr(p, @0)"),
+        "__open" => return new Simple([Ty::Str, Ty::Str, Ty::Bool], Ty::Int, "rt_open(p, @0, @1, @2)"),
+        "__read_at" => return new Simple([Ty::Int, Ty::Int, Ty::Int], maybe_str(), "rt_read_at(p, @L, @0, @1, @2)"),
+        "__write_at" => return new Simple([Ty::Int, Ty::Int, Ty::Str], Ty::Bool, "rt_write_at(p, @L, @0, @1, @2)"),
+        "__file" => return new Simple([Ty::Int, Ty::Int, Ty::Int], Ty::Int, "rt_file(p, @L, @0, @1, @2)"),
+        "__run" => return new Simple([Ty::Str, Ty::Str, Ty::Str, Ty::Int], maybe_str(), "rt_run(p, @L, @0, @1, @2, @3)"),
+        "__signal" => return new Simple([Ty::Int], Ty::Int, "rt_signal(p, @0)"),
+        "__line" => return new Simple([], maybe_str(), "rt_line(p, @L)"),
+        "__recv" => return new Simple([Ty::Int, Ty::Int, Ty::Int], maybe_str(), "rt_recv(p, @L, @0, @1, @2)"),
+        "__send" => return new Simple([Ty::Int, Ty::Str, Ty::Int], Ty::Bool, "rt_send_all(p, @L, @0, @1, @2)"),
+        "__accept" => return new Simple([Ty::Int, Ty::Int], Ty::Int, "rt_accept(p, @L, @0, @1)"),
+        "__listen" => return new Simple([Ty::Str, Ty::Int], Ty::Int, "rt_listen(p, @0, @1)"),
+        "__connect" => return new Simple([Ty::Str, Ty::Int, Ty::Int], Ty::Int, "rt_connect(p, @L, @0, @1, @2)"),
+        "__take" => return new Simple([Ty::Int], Ty::Bool, "rt_take(p, @0)"),
+        "__port" => return new Simple([Ty::Int], Ty::Int, "rt_port(p, @0)"),
+        "__close" => return new Simple([Ty::Int], Ty::Void, "rt_close(p, @0)"),
+        "__ask" => return new Simple([], Ty::Int, "rt_ask(p)"),
+        "__task_done" => return new Simple([Ty::Int, Ty::Int], Ty::Bool, "rt_task_done(p, @L, @0, @1)"),
+        "__task_cancel" => return new Simple([Ty::Int, Ty::Int], Ty::Void, "rt_task_cancel(p, @L, @0, @1)"),
+        "time_ms" => return new Simple([], Ty::Int, "(rt_now(p) / 1000000)"),
+        default => return null,
+    }
+}
+// How many arguments the others take.
+function builtin_args(string $name): int {
+    return match ($name) {
+        "self" => 0,
+        "intdiv", "__await", "__parallel", "min", "max", "send", "monitor", "__answer" => 2,
+        "__await_for", "__parallel_range", "__reply" => 3,
+        default => 1,
+    };
+}
+function need_args(string $name, int $n, int $given, int $pos): Result<bool, Error> {
+    if ($n == $given) { return Result::Ok(true); }
+    return fail($pos, "`$name()` takes $n, not $given");
+}
+function ok_void(): Result<Val, Error> { return Result::Ok(void_val()); }
+function helpers(Gen &$g) {
+    reg(&$g, Ty::Arr(Ty::Str));
+    if (!isset($g->seen["explode()"])) {
+        $g->seen["explode()"] = true;
+        $g->data .= EXPLODE;
+    }
+}
+function first_param(Ty $t): Ty { return match ($t) { Fn($p, $r) => $p[0], default => Ty::Void }; }
+function result_of(Ty $t): Ty { return match ($t) { Fn($p, $r) => $r, default => Ty::Void }; }
+function gen_pid(Gen &$g, Expr $e): Result<Val, Error> {
+    $to = try gen_expr(&$g, $e, null);
+    if (!is_pid($to->ty)) { return fail($e->pos, "expected a Pid, found " . show($to->ty)); }
+    return Result::Ok($to);
+}
+function builtin(Gen &$g, string $name, array<Expr> $args, int $pos, ?Ty $want): Result<Val, Error> {
+    $line = $g->line($pos);
+    $s = simple_builtin($name);
+    if ($s != null) {
+        try need_args($name, count($s->types), count($args), $pos);
+        array<Val> $vals = [];
+        foreach ($args as $i => $a) { $v = try expr_as(&$g, $a, $s->types[$i]); $vals[] = $v; }
+        $c = str_replace("@L", "$line", $s->code);
+        foreach ($vals as $i => $v) { $c = str_replace("@$i", $v->c, $c); }
+        if ($name == "explode" || $name == "implode") { helpers(&$g); }
+        $r = void_val();
+        if ($s->ret == Ty::Void) { put(&$g, "$c;"); } else { $r = val(&$g, $s->ret, $c); }
+        drop_all(&$g, $vals);
+        return Result::Ok($r);
+    }
+    if ($name == "exit") {
+        if (count($args) > 1) { return fail($pos, "`exit()` takes 1, not " . count($args)); }
+        $code = "0";
+        if (count($args) == 1) { $v = try expr_as(&$g, $args[0], Ty::Int); $code = $v->c; }
+        put(&$g, "rt_exit(p, $line, $code);");
+        return Result::Ok(new Val("", Ty::Never, false));
+    }
+    try need_args($name, builtin_args($name), count($args), $pos);
+    match ($name) {
+        "count" => {
+            $kept = $g->steady_of($args[0]);
+            if ($kept != null) { return plain($kept->len, Ty::Int); }
+            $v = try gen_expr(&$g, $args[0], null);
+            if (!match ($v->ty) { Arr($t) => true, Map($k, $t) => true, default => false }) { return fail($pos, "`count()` needs an array, found " . show($v->ty)); }
+            $r = val(&$g, Ty::Int, "$v->c->len");
+            drop_val(&$g, $v);
+            return Result::Ok($r);
+        }
+        "intdiv" => {
+            $a = try gen_expr(&$g, $args[0], null);
+            $b = try gen_expr(&$g, $args[1], null);
+            $big = $a->ty == U64 || $b->ty == U64;
+            $ty = $big ? U64 : Ty::Int;
+            $a = try fit(&$g, $a, $ty, $args[0]->pos);
+            $b = try fit(&$g, $b, $ty, $args[1]->pos);
+            return Result::Ok(val(&$g, $ty, ($big ? "rt_udiv" : "rt_div") . "(p, $line, $a->c, $b->c)"));
+        }
+        // Starts `$f()` in a process of its own, and gives the number of the task.
+        "__async" => {
+            $f = try gen_expr(&$g, $args[0], null);
+            $made = result_of($f->ty);
+            try sendable($g, $made, $pos);
+            $id = new_id(&$g);
+            $u = mangle($made);
+            $cu = cty(&$g, $made);
+            $g->tasks = true;
+            $g->protos .= "static void task$id(Proc *p);\n";
+            $g->code .= "static void task$id(Proc *p) {\nuint64_t owner = dec_int(p);\nint64_t ref = dec_int(p);\nclo *f = dec_clo(p);\nrt_done_in(p);\n"
+                . "$cu r = (($cu (*)(clo *))f->vt->call)(f);\nrel_clo(p, f);\nenc_int(p, 0);\nenc_$u(p, r);\nrel_$u(p, r);\nrt_task_made(p, owner, ref);\n}\n";
+            $r = val(&$g, Ty::Int, "rt_async(p, $line, task$id, $f->c)");
+            drop_val(&$g, $f);
+            return Result::Ok($r);
+        }
+        // The result of a task, and the same with a time to wait, which gives null if that is over.
+        "__await", "__await_for" => {
+            $timed = $name == "__await_for";
+            $owner = try expr_as(&$g, $args[0], Ty::Int);
+            $task = try expr_as(&$g, $args[1], Ty::Int);
+            $ms = "0";
+            if ($timed) { $v = try expr_as(&$g, $args[2], Ty::Int); $ms = $v->c; }
+            if ($want == null) { return fail($pos, "write the type of the result"); }
+            $ty = $timed ? inner($want) : $want;
+            $r = dest(&$g, $want);
+            put(&$g, "if (rt_await(p, $line, $owner->c, $task->c, " . ($timed ? "true" : "false") . ", $ms)) {\ndec_int(p);");
+            $c = tmp(&$g, $ty, "dec_" . mangle($ty) . "(p)");
+            put(&$g, "rt_done_in(p);");
+            try store(&$g, $r, new Val($c, $ty, true), $pos);
+            put(&$g, "} else {");
+            if ($timed) { try store(&$g, $r, null_val(), $pos); } else { put(&$g, "__builtin_unreachable();"); }
+            put(&$g, "}");
+            return Result::Ok($r);
+        }
+        "__parallel", "__parallel_range" => return parallel(&$g, $name == "__parallel_range", $args, $line, $pos),
+        "__wrap" => {
+            $v = try gen_expr(&$g, $args[0], null);
+            if (!is_whole($v->ty)) { return fail($pos, "only whole numbers can be wrapped, not " . show($v->ty)); }
+            $ty = $want ?? Ty::Int;
+            return Result::Ok(val(&$g, $ty, "(" . $g->c_type($ty) . ")$v->c"));
+        }
+        "__bytes", "__string" => {
+            $bytes = Ty::Arr(Ty::Num(8, false));
+            reg(&$g, $bytes);
+            $to = $name == "__bytes";
+            $v = try expr_as(&$g, $args[0], $to ? Ty::Str : $bytes);
+            $r = val(&$g, $to ? $bytes : Ty::Str, $to ? "arr_u8_new(p, $v->c->len)" : "rt_str_of(p, $v->c->len ? (char *)$v->c->d : \"\", $v->c->len)");
+            if ($to) { put(&$g, "$r->c->len = $v->c->len;\nif ($v->c->len) memcpy($r->c->d, $v->c->d, $v->c->len);"); }
+            drop_val(&$g, $v);
+            return Result::Ok($r);
+        }
+        "abs" => {
+            $v = try gen_expr(&$g, $args[0], null);
+            $v = try loose(&$g, $v, $pos);
+            if ($v->ty == Ty::Int) { return Result::Ok(val(&$g, Ty::Int, "$v->c < 0 ? rt_sub(p, $line, 0, $v->c) : $v->c")); }
+            if ($v->ty == Ty::Float) { return Result::Ok(val(&$g, Ty::Float, "fabs($v->c)")); }
+            return fail($pos, "`abs()` needs a number, found " . show($v->ty));
+        }
+        "min", "max" => {
+            $a = try gen_expr(&$g, $args[0], null);
+            $b = try gen_expr(&$g, $args[1], null);
+            if (!is_number($a->ty) || !is_number($b->ty)) { return fail($pos, "`$name()` needs numbers, found " . show($a->ty) . " and " . show($b->ty)); }
+            $ty = join($a->ty, $b->ty, null);
+            $a = try fit(&$g, $a, $ty, $args[0]->pos);
+            $b = try fit(&$g, $b, $ty, $args[1]->pos);
+            return Result::Ok(val(&$g, $ty, "$a->c " . ($name == "min" ? "<" : ">") . " $b->c ? $a->c : $b->c"));
+        }
+        "parse_float", "parse_int" => {
+            $v = try expr_as(&$g, $args[0], Ty::Str);
+            $float = $name == "parse_float";
+            $r = val(&$g, Ty::Opt($float ? Ty::Float : Ty::Int), "{0}");
+            put(&$g, "$r->c.has = rt_$name(" . ($float ? "p, " : "") . "$v->c, &$r->c.v);");
+            drop_val(&$g, $v);
+            return Result::Ok($r);
+        }
+        "isset" => {
+            $l = try lookup(&$g, $args[0], $pos);
+            if ($l->cond == "" && !is_opt($l->ty)) { return fail($pos, show($l->ty) . " is always set"); }
+            $there = is_opt($l->ty) ? $g->present(inner($l->ty), $l->c) : "";
+            $r = val(&$g, Ty::Bool, $l->cond == "" ? $there : ($there == "" ? $l->cond : "($l->cond) && $there"));
+            drop_all(&$g, $l->hold);
+            return Result::Ok($r);
+        }
+        "sleep_ms" => {
+            $v = try expr_as(&$g, $args[0], Ty::Int);
+            put(&$g, "rt_sleep(p, $line, $v->c);");
+            return ok_void();
+        }
+        "send" => {
+            $to = try gen_expr(&$g, $args[0], null);
+            $t = Ty::Void;
+            match ($to->ty) {
+                Ty::Pid($x) => { $t = $x; }
+                default => return fail($args[0]->pos, "expected a Pid, found " . show($to->ty)),
+            }
+            if ($t == Ty::Void) { return fail($pos, "this process receives no messages"); }
+            $v = try expr_as(&$g, $args[1], $t);
+            encode(&$g, [$v]);
+            put(&$g, "rt_send(p, $line, $to->c);");
+            return ok_void();
+        }
+        "self" => {
+            $t = $g->receives;
+            if ($t == null) { return fail($pos, "say what this function receives to use `self()`: `function name() receives Type { ... }`"); }
+            return Result::Ok(val(&$g, Ty::Pid($t), "rt_self(p)"));
+        }
+        "monitor" => {
+            $to = try gen_pid(&$g, $args[0]);
+            $t = $g->receives;
+            if ($t == null) { return fail($pos, "say what this function receives to use `monitor()`: `function name() receives Type { ... }`"); }
+            $v = try expr_as(&$g, $args[1], $t);
+            encode(&$g, [$v]);
+            put(&$g, "rt_monitor(p, $to->c);");
+            return ok_void();
+        }
+        "kill", "own", "link" => {
+            if ($name == "link") { match ($args[0]->kind) { Spawn($f, $a) => return gen_spawn(&$g, $f, $a, true, $pos), default => {} } }
+            $to = try gen_pid(&$g, $args[0]);
+            put(&$g, $name == "kill" ? "rt_kill(p->w, $to->c);\nRT_TICK(p);" : ($name == "own" ? "rt_tie(p, rt_self(p), $to->c, END_ALWAYS);" : "rt_link(p, $to->c);"));
+            return Result::Ok($to);
+        }
+        "__sort" => {
+            $v = try gen_expr(&$g, $args[0], null);
+            $t = item_type($v->ty) ?? Ty::Void;
+            if ($t != Ty::Int && $t != Ty::Float && $t != Ty::Str) {
+                drop_val(&$g, $v);
+                return gen_expr(&$g, new Expr(Ex::Call("sort_compared", $args), $pos), null);
+            }
+            $to = val(&$g, $v->ty, mangle($v->ty) . "_new(p, $v->c->len)");
+            $sort = sort_code($v->ty, "$v->c->d", "$to->c->d", "$to->c->len");
+            put(&$g, "$to->c->len = $v->c->len;\n$sort");
+            drop_val(&$g, $v);
+            return Result::Ok($to);
+        }
+        // The places of the items in the order of their values.
+        "__order" => {
+            $v = try gen_expr(&$g, $args[0], null);
+            $t = item_type($v->ty) ?? Ty::Void;
+            if ($t != Ty::Int && $t != Ty::Float && $t != Ty::Str) {
+                drop_val(&$g, $v);
+                return gen_expr(&$g, new Expr(Ex::Call("order_compared", $args), $pos), null);
+            }
+            $ty = Ty::Arr(Ty::Int);
+            reg(&$g, $ty);
+            $to = val(&$g, $ty, "arr_int_new(p, $v->c->len)");
+            put(&$g, "$to->c->len = $v->c->len;\nsort_order(p, $v->c->d, $to->c->d, $v->c->len, " . ($t == Ty::Str ? "true" : "false") . ", " . ($t == Ty::Float ? "true" : "false") . ");");
+            drop_val(&$g, $v);
+            return Result::Ok($to);
+        }
+        "__text" => {
+            $v = try gen_expr(&$g, $args[0], null);
+            if ($v->ty == Ty::Str || $v->ty == Ty::Bool || is_number($v->ty)) { return text_part(&$g, $v, $pos, false); }
+            drop_val(&$g, $v);
+            return Result::Ok(literal(&$g, "it holds an error"));
+        }
+        "__reply" => {
+            $to = try expr_as(&$g, $args[0], Ty::Int);
+            $id = try expr_as(&$g, $args[1], Ty::Int);
+            $v = try gen_expr(&$g, $args[2], null);
+            encode(&$g, [$v]);
+            put(&$g, "rt_reply(p, $to->c, $id->c);");
+            return ok_void();
+        }
+        "__answer" => {
+            $id = try expr_as(&$g, $args[0], Ty::Int);
+            $ms = try expr_as(&$g, $args[1], Ty::Int);
+            $ty = $want ?? Ty::Void;
+            if (!is_opt($ty)) { return fail($pos, "write the type of the answer"); }
+            $t = inner($ty);
+            $r = dest(&$g, $ty);
+            put(&$g, "if (rt_answer(p, $line, $id->c, $ms->c)) {");
+            $c = tmp(&$g, $t, "dec_" . mangle($t) . "(p)");
+            put(&$g, "rt_done_in(p);");
+            try store(&$g, $r, new Val($c, $t, true), $pos);
+            put(&$g, "} else {");
+            try store(&$g, $r, null_val(), $pos);
+            put(&$g, "}");
+            return Result::Ok($r);
+        }
+        "panic" => {
+            $v = try expr_as(&$g, $args[0], Ty::Str);
+            put(&$g, "rt_panic(p, $line, $v->c->d, $v->c->len);");
+            return Result::Ok(new Val("", Ty::Never, false));
+        }
+        "assert" => {
+            $v = try expr_as(&$g, $args[0], Ty::Bool);
+            put(&$g, "if (unlikely(!$v->c)) PANIC(p, $line, \"assertion failed\");");
+            return ok_void();
+        }
+        default => panic("$name is not built in"),
+    }
+}
+// `parallel_map($list, $f)`. With `$range` it gets the first number and how many there are in place of an array.
+function parallel(Gen &$g, bool $range, array<Expr> $args, int $line, int $pos): Result<Val, Error> {
+    $list = try gen_expr(&$g, $args[0], null);
+    $n = "$list->c->len";
+    if ($range) { $v = try gen_expr(&$g, $args[1], null); $n = $v->c; }
+    $f = try gen_expr(&$g, $args[$range ? 2 : 1], null);
+    $item = first_param($f->ty);
+    $made = result_of($f->ty);
+    try sendable($g, $item, $pos);
+    try sendable($g, $made, $pos);
+    $all = Ty::Arr($made);
+    $t = mangle($item);
+    $u = mangle($made);
+    $ct = cty(&$g, $item);
+    $cu = cty(&$g, $made);
+    $id = new_id(&$g);
+    cty(&$g, $all);
+    $get = $range ? "int64_t v = x->from + i;" : ($g->heap($item) ? "enc_$t(p, in[i]); rt_part_in(p); $ct v = dec_$t(p); rt_done_in(p);" : "$ct v = in[i];");
+    $drop = $g->heap($item) ? "rel_$t(p, v);" : "";
+    // What was made is in the block of the parent after each one, so that nothing is lost in a crash.
+    $give = $g->heap($made) ? "p->out = x->made[b]; x->made[b] = NULL; enc_$u(p, r); x->made[b] = p->out; p->out = NULL; rel_$u(p, r);" : "(($cu *)x->out)[i] = r;";
+    $g->tasks = true;
+    $g->protos .= "static void part$id(Proc *p, struct parallel *x);\n";
+    $g->code .= "static void part$id(Proc *p, struct parallel *x) {\nclo *f = dec_clo(p);\nrt_done_in(p);\nconst $ct *in = x->in;\n"
+        . "for (;;) {\nint64_t i = atomic_fetch_add(&x->next, x->step), b = i / x->step, end = i + x->step < x->n ? i + x->step : x->n;\nif (i >= x->n) break;\n"
+        . "for (; i < end; i++) {\nRT_TICK(p);\n$get\n$cu r = (($cu (*)(clo *, $ct))f->vt->call)(f, v);\n$drop\n$give\n}\n}\nrel_clo(p, f);\n}\n";
+    $r = tmp(&$g, $all, mangle($all) . "_new(p, $n)");
+    put(&$g, "if ($n) {\nstruct parallel x = rt_parts($n);\n" . ($range ? "x.from = $list->c;" : "x.in = $list->c->d;") . "\nx.work = part$id;");
+    if ($g->heap($made)) {
+        put(&$g, "int64_t blocks = rt_blocks(&x);\nx.made = rt_alloc(p, blocks * sizeof(Msg *));\nmemset(x.made, 0, blocks * sizeof(Msg *));\nrt_parallel(p, $line, &x, $f->c);\n"
+            . "for (int64_t b = 0; b < blocks; b++) {\np->in = x.made[b];\np->in_at = 0;\nfor (int64_t i = b * x.step; i < x.n && i < (b + 1) * x.step; i++) {$r}->d[{$r}->len++] = dec_$u(p);\nrt_done_in(p);\n}\n"
+            . "rt_free(p, x.made, blocks * sizeof(Msg *));");
+    } else {
+        put(&$g, "x.out = {$r}->d;\nrt_parallel(p, $line, &x, $f->c);\n{$r}->len = x.n;");
+    }
+    put(&$g, "}");
+    drop_val(&$g, $list);
+    drop_val(&$g, $f);
+    return Result::Ok(new Val($r, $all, true));
+}

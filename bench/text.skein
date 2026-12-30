@@ -1,0 +1,2 @@
+// Builds a text of 200,000 parts, splits it and searches in each, 20 times.
+function main() { $total = 0; for ($k = 0; $k < 20; $k++) { $s = ""; for ($i = 0; $i < 200000; $i++) { $s .= "item $i, "; } $parts = explode(", ", $s); $total += strlen($s) + count($parts); foreach ($parts as $p) { if (str_contains($p, "99")) { $total++; } } } echo $total, "\n"; }

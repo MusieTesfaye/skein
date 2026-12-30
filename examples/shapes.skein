@@ -1,0 +1,47 @@
+struct User {
+    string $name;
+    ?string $email;
+    array<string> $tags;
+
+    function label(): string {
+        return "{$this->name} <" . ($this->email ?? "no email") . ">";
+    }
+    function tagged(string $tag): User {
+        $tags = $this->tags;
+        $tags[] = $tag;
+        return $this with { tags: $tags };
+    }
+}
+
+enum Shape {
+    case Circle(float $radius);
+    case Rect(float $width, float $height);
+    case Dot;
+}
+
+function area(Shape $s): float {
+    return match ($s) {
+        Circle($r)   => 3.14159 * $r * $r,
+        Rect($w, $h) => $w * $h,
+        Dot          => 0,
+    };
+}
+
+function main() {
+    $sara = new User(name: "Sara", email: null, tags: []);
+    $copy = $sara->tagged("admin")->tagged("staff");
+    $copy->email = "sara@example.com";
+    echo $sara->label(), " ", count($sara->tags), "\n";
+    echo $copy->label(), " ", implode("+", $copy->tags), "\n";
+
+    foreach ([Shape::Circle(2.0), Shape::Rect(3.0, 4.5), Shape::Dot] as $s) {
+        echo area($s), "\n";
+    }
+
+    $email = $sara->email;
+    if ($email != null) {
+        echo "length ", strlen($email), "\n";
+    } else {
+        echo "none\n";
+    }
+}

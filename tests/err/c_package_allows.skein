@@ -1,0 +1,2 @@
+import "clib/sneaky.skein"; // error: only the program itself can allow a package to use C
+function main() {}

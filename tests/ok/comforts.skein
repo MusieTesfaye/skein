@@ -1,0 +1,143 @@
+// `?->`, `$s[0]`, named arguments, taking values apart, static methods, and methods of enums.
+struct Address { string $city; ?string $zip; }
+struct Person {
+    string $name;
+    ?Address $address;
+    ?Person $boss;
+    static function named(string $name): self { return new self($name, null, null); }
+    function at(string $city, ?string $zip = null): self { return $this with { address: new Address($city, $zip) }; }
+    function hello(string $greeting = "hello", string $end = "!"): string { return "$greeting {$this->name}$end"; }
+    function shout() { echo strtoupper($this->name), "\n"; }
+    function chief(): ?Person { return $this->boss; }
+}
+interface Labeled { function label(): string; function twice(): string { return $this->label() . $this->label(); } }
+enum Suit implements Labeled {
+    case Hearts; case Spades;
+    case Joker(int $n);
+    static function parse(string $s): ?self { return match ($s) { "h" => self::Hearts, "s" => Suit::Spades, default => null }; }
+    function label(): string { return match ($this) { self::Hearts => "H", Spades => "S", Joker($n) => "J$n" }; }
+    function next(): self { return match ($this) { Hearts => Suit::Spades, default => Suit::Joker(n: 1) }; }
+}
+enum Tree<T> {
+    case Leaf;
+    case Node(Tree<T> $left, T $value, Tree<T> $right);
+    static function one(T $v): self { return self::Node(self::Leaf, $v, self::Leaf); }
+    function size(): int { return match ($this) { Leaf => 0, Node($l, $v, $r) => $l->size() + 1 + $r->size() }; }
+}
+struct Stack<T> {
+    private array<T> $items;
+    static function empty(): Stack<T> { return new Stack([]); }
+    static function of(T $first): self { return new self([$first]); }
+    function push(T $x): self { $all = $this->items; $all[] = $x; return new self($all); }
+    function size(): int { return count($this->items); }
+}
+struct Range {
+    int $low;
+    int $high;
+    private static function secret(): int { return 7; }
+    static function open(): int { return self::secret(); }
+}
+struct Mixed { string $name; array<int> $list; Range $range; }
+
+function range_of(array<int> $all): Range {
+    [$low, $high] = [$all[0], $all[0]];
+    foreach ($all as $x) { if ($x < $low) { $low = $x; } if ($x > $high) { $high = $x; } }
+    return new Range($low, $high);
+}
+function box(int $width, int $height = 1, string $fill = "#", bool $open = false): string { return "$width x $height $fill" . ($open ? " open" : ""); }
+function pair<A, B>(A $a, B $b): string { return "$a-$b"; }
+function say(string $s): string { echo "[$s]"; return $s; }
+function show(Labeled $l): string { return $l->twice(); }
+function worker(Pid<int> $to, int $n) { send($to, $n * 2); }
+function maybe(bool $yes): Result<array<int>, string> { return $yes ? Result::Ok([1, 2, 3]) : Result::Err("no"); }
+function tried(bool $yes): Result<int, string> { [$a, , $c] = try maybe($yes); return Result::Ok($a + $c); }
+
+function safe() {
+    ?Person $bob = Person::named("Bob") with { boss: Person::named("Ann")->at("Rome", "00100") };
+    echo $bob?->boss?->address?->city ?? "-", " ", strlen($bob?->boss?->address?->zip ?? ""), " ", strlen($bob?->name ?? ""), "\n";
+    ?Person $none = null;
+    $none?->shout();
+    $bob?->shout();
+    $len = $none?->hello(say("never"));
+    echo $len == null ? "null" : "text", " ", $bob?->hello(end: "?") ?? "", "\n";
+    ?Range $r = new Range(3, 4);
+    echo ($r?->low ?? 0) + ($r?->high ?? 0), "\n";
+}
+function strings() {
+    $s = "hello";
+    echo $s[0], $s[-1], $s[1 + 1], " ", $s[9] ?? "none", $s[-6] ?? "none", $s[-5] ?? "none", " ", isset($s[4]) ? "yes" : "no", isset($s[5]) ? "yes" : "no", "\n";
+    $n = 0;
+    for ($i = 0; $i < strlen($s); $i++) { if ($s[$i] == "l") { $n++; } }
+    $c = $s[1];
+    $c .= $s[0];
+    echo $n, " ", $c, " ", $s[1], " ", ("a" . "bc")[2], " {$s[4]}", "\n";
+    $words = ["one", "two"];
+    echo $words[1][0], strtoupper($words[0][0]), "\n";
+}
+function named() {
+    echo box(3), ", ", box(3, fill: "."), ", ", box(open: true, width: 2), ", ", box(height: 5, width: 4), "\n";
+    echo pair(b: say("x"), a: 1), " ", pair(a: say("y"), b: say("z")), "\n";
+    echo Person::named(name: "Di")->hello(end: "."), " ", Suit::Joker(n: 4)->label(), "\n";
+}
+function parts() {
+    $r = range_of([4, 9, 2]);
+    [$low, $high] = $r;
+    [$a, $b] = ["text", 2.5];
+    [$low, $high] = [$high, $low];
+    echo $low, " ", $high, " ", $a, " ", $b, "\n";
+    ["x" => $x, "y" => $y] = ["x" => 1, "y" => 2, "z" => 3];
+    [2 => $third, 0 => $first] = [10, 20, 30];
+    [$name, [$one, _, $three], [$l, $h]] = new Mixed("m", [1, 2, 3], $r);
+    echo $x + $y, " ", $third, " ", $first, " ", $name, $one, $three, $l, $h, "\n";
+    $all = [5, 6, 7];
+    [$all[0], $all[2]] = [$all[2], $all[0]];
+    foreach ([[1, 2], [3, 4]] as [$p, $q]) { echo $p * $q, " "; }
+    foreach (["a" => new Range(1, 2), "b" => new Range(3, 4)] as $k => [$p, $q]) { echo $k, $p + $q, " "; }
+    for ([$i, $j] = [0, 1]; $j < 50; [$i, $j] = [$j, $i + $j]) { echo $j, ","; }
+    ?int $known = 3;
+    array<int> $list = [1];
+    [$known, $list] = [null, []];
+    echo implode(" ", array_map(fn($x) => "$x", $all)), " ", $known ?? -1, count($list), "\n";
+    match (tried(true)) { Ok($n) => { echo $n; } Err($e) => { echo $e; } }
+    match (tried(false)) { Ok($n) => { echo $n; } Err($e) => { echo $e, "\n"; } }
+    // Taking apart does not keep the array, so this changes it in place.
+    $big = [[1, 2], [3, 4]];
+    [$row, $other] = $big;
+    $row[] = 9;
+    echo count($big[0]), count($row), count($other), "\n";
+}
+function types() {
+    Stack<string> $s = Stack::empty();
+    echo $s->push("a")->push("b")->size(), Stack::of(1)->push(2)->size(), Range::open(), "\n";
+    echo Suit::parse("h")?->label() ?? "?", Suit::parse("x")?->label() ?? "?", " ", Suit::Hearts->next()->label(), Suit::Spades->next()->label(), " ", show(Suit::Joker(3)), "\n";
+    array<Labeled> $all = [Suit::Hearts, Suit::Joker(5)];
+    foreach ($all as $l) { echo $l->twice(), " "; }
+    echo Tree::one(5)->size(), Tree::Node(Tree::one("a"), "b", Tree::one("c"))->size(), "\n";
+    foreach (array_map(Person::named(...), ["x", "y"]) as $p) { echo $p->hello("hi"), " "; }
+    echo "\n";
+}
+function main() receives int {
+    safe(); strings(); named(); parts(); types();
+    spawn worker(n: 21, to: self());
+    receive { $n => { echo $n, "\n"; } }
+}
+// out: Rome 5 3
+// out: BOB
+// out: null hello Bob?
+// out: 7
+// out: hol nonenoneh yesno
+// out: 2 eh e c o
+// out: tO
+// out: 3 x 1 #, 3 x 1 ., 2 x 1 # open, 4 x 5 #
+// out: [x][y][z]1-x y-z
+// out: hello Di. J4
+// out: 9 2 text 2.5
+// out: 3 30 10 m1329
+// out: 2 12 a3 b7 1,1,2,3,5,8,13,21,34,7 6 5 -10
+// out: 4no
+// out: 232
+// out: 227
+// out: H? SJ1 J3J3
+// out: HH J5J5 13
+// out: hi x! hi y! 
+// out: 42

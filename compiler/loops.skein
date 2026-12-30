@@ -1,0 +1,753 @@
+// What makes loops quick: arrays whose parts are read once, checks that are made once for many rounds, and sums that are
+// worked out for several columns at once.
+import "types.skein";
+
+// ---- What the code in a loop is like ----
+
+// What a body like those of `brief` assigns to in another way than with `+=` and the like.
+function replaced(array<Stmt> $b, array<string, bool> &$names) {
+    foreach ($b as $s) {
+        match ($s->kind) {
+            Let($t, $n, $e) => { $names[$n] = true; }
+            If($c, $a, $b) => { replaced($a, &$names); replaced($b, &$names); }
+            Block($b) => { replaced($b, &$names); }
+            default => {}
+        }
+    }
+}
+const QUICK = ["count", "strlen", "ord", "abs", "min", "max", "sqrt", "floor", "intdiv", "intval", "floatval", "chr"];
+// Whether working this out takes a moment, does nothing else, and calls no function of the program.
+function simple_expr(Expr $e): bool {
+    return match ($e->kind) {
+        Int($v) => true,
+        Big($v) => true,
+        Float($v) => true,
+        Bool($v) => true,
+        Null => true,
+        Var($n) => true,
+        Const($n) => true,
+        Str($p) => array_all($p, fn($x) => match ($x) { Lit($s) => true, Code($e) => false }),
+        Call($n, $a) => in_array($n, QUICK) && array_all($a, simple_expr(...)),
+        New($n, $a) => array_all($a, fn($x) => simple_expr($x->value)),
+        Field($a, $n) => simple_expr($a),
+        Not($a) => simple_expr($a),
+        Flip($a) => simple_expr($a),
+        Neg($a) => simple_expr($a),
+        With($a, $b) => simple_expr($a) && array_all($b, fn($x) => simple_expr($x->value)),
+        Index($a, $b) => simple_expr($a) && simple_expr($b),
+        Bin($op, $a, $b) => $op != "." && simple_expr($a) && simple_expr($b),
+        Cond($a, $b, $c) => simple_expr($a) && simple_expr($b) && simple_expr($c),
+        default => false,
+    };
+}
+// Gives a variable in such an expression another name.
+function rename(Expr $e, string $from, string $to): Expr {
+    return new Expr(match ($e->kind) {
+        Var($n) => $n == $from ? Ex::Var($to) : $e->kind,
+        Call($n, $a) => Ex::Call($n, array_map(fn($x) => rename($x, $from, $to), $a)),
+        New($n, $a) => Ex::New($n, array_map(fn($x) => new Given($x->name, rename($x->value, $from, $to)), $a)),
+        Field($a, $n) => Ex::Field(rename($a, $from, $to), $n),
+        Not($a) => Ex::Not(rename($a, $from, $to)),
+        Flip($a) => Ex::Flip(rename($a, $from, $to)),
+        Neg($a) => Ex::Neg(rename($a, $from, $to)),
+        With($a, $b) => Ex::With(rename($a, $from, $to), array_map(fn($x) => new Given($x->name, rename($x->value, $from, $to)), $b)),
+        Index($a, $b) => Ex::Index(rename($a, $from, $to), rename($b, $from, $to)),
+        Bin($op, $a, $b) => Ex::Bin($op, rename($a, $from, $to), rename($b, $from, $to)),
+        Cond($a, $b, $c) => Ex::Cond(rename($a, $from, $to), rename($b, $from, $to), rename($c, $from, $to)),
+        default => $e->kind,
+    }, $e->pos);
+}
+// Whether a loop body only does what takes a moment, so that a thousand rounds are nothing to wait for.
+function brief(array<Stmt> $b): bool {
+    return array_all($b, fn($s) => match ($s->kind) {
+        Let($t, $n, $e) => simple_expr($e),
+        Set($p, $op, $e) => $op != "." && simple_expr($p) && simple_expr($e),
+        Push($p, $e) => simple_expr($p) && simple_expr($e),
+        If($c, $a, $b) => simple_expr($c) && brief($a) && brief($b),
+        Block($b) => brief($b),
+        Return($e) => $e != null ? simple_expr($e) : true,
+        Break => true,
+        Continue => true,
+        default => false,
+    });
+}
+// Whether something in such a body goes elsewhere than to its end.
+function leaves(array<Stmt> $b): bool {
+    return array_any($b, fn($s) => match ($s->kind) {
+        Return($e) => true,
+        Break => true,
+        Continue => true,
+        If($c, $a, $b) => leaves($a) || leaves($b),
+        Block($b) => leaves($b),
+        default => false,
+    });
+}
+// The call `count($x)`: what is counted.
+function counted(Expr $e, string $f): ?Expr { return match ($e->kind) { Call($n, $a) => $n == $f && count($a) == 1 ? $a[0] : null, default => null }; }
+
+// ---- Arrays that stay ----
+
+struct Uses { int $all; int $good; }
+// Finds the arrays that stay as long as they are in a loop, and reads their parts before it.
+function hold(Gen &$g, ?Expr $cond, array<Stmt> $body, array<Stmt> $step): int {
+    $g->items = [];
+    // For each name: how often it is used, and how often in a way that changes neither its length nor who else has it.
+    array<string, Uses> $uses = [];
+    array<string, bool> $grow = [];
+    array<string, bool> $rows = [];
+    array<string, bool> $changed = [];
+    assigned($body, $g->muts, &$changed);
+    assigned($step, $g->muts, &$changed);
+    array<Node> $nodes = [];
+    if ($cond != null) { visit($cond, &$nodes); }
+    visit_all($body, &$nodes);
+    visit_all($step, &$nodes);
+    foreach ($nodes as $n) {
+        match ($n) {
+            Row($a, $i) => { $rows["$a $i"] = true; }
+            Grow($n) => { $grow[$n] = true; }
+            Var($n) => { use_of(&$uses, $n, 1, 0); }
+            Base($n) => { use_of(&$uses, $n, 0, 1); }
+            Bind($n) => { $changed[$n] = true; use_of(&$uses, $n, 1 << 20, 0); }
+            Inner($n) => { use_of(&$uses, $n, 1 << 20, 0); }
+            default => {}
+        }
+    }
+    if ($cond != null) {
+        array<string> $names = [];
+        handed($cond, &$names);
+        foreach ($names as $n) { $changed[$n] = true; }
+    }
+    $had = count($g->steady);
+    foreach (sort(array_keys($uses)) as $n) {
+        $u = $uses[$n];
+        $l = $g->local($n);
+        if ($l == null) { continue; }
+        $t = item_type($l->ty);
+        if ($t == null || $u->all != $u->good || $g->find_steady($l->c) != null) { continue; }
+        $id = new_id(&$g);
+        ?string $cap = null;
+        if (isset($grow[$n])) { $cap = "m$id"; }
+        $c = $l->c;
+        $s = new Steady($c, "d$id", "n$id", "o$id", $cap);
+        $ct = cty(&$g, $t);
+        put(&$g, "$ct *$s->d = {$c}->d;\nint64_t $s->len = {$c}->len;\nbool $s->only = {$c}->rc == 1;");
+        if ($cap != null) { put(&$g, "int64_t $cap = {$c}->cap;"); }
+        $g->steady[] = $s;
+    }
+    foreach (sort(array_keys($rows)) as $r) {
+        $both = explode(" ", $r);
+        if (isset($changed[$both[0]]) || isset($changed[$both[1]])) { continue; }
+        $a = $g->local($both[0]);
+        $index = $g->local_int($both[1]);
+        if ($a == null || $index == null) { continue; }
+        $t = item_type(item_type($a->ty) ?? Ty::Void);
+        if ($t == null || $g->find_steady($a->c) == null) { continue; }
+        if (array_any($g->rows, fn($r) => $r->array == $a->c && $r->index == $index)) { continue; }
+        $id = new_id(&$g);
+        $ct = cty(&$g, $t);
+        put(&$g, "$ct *d$id = NULL;\nint64_t n$id = 0;");
+        $g->rows[] = new Row($a->c, $index, "d$id", "n$id", $had);
+    }
+    return $had;
+}
+function use_of(array<string, Uses> &$uses, string $n, int $all, int $good) {
+    $u = $uses[$n] ?? new Uses(0, 0);
+    $uses[$n] = new Uses($u->all + $all, $u->good + $good);
+}
+// After a loop, with what `hold` gave before it.
+function release(Gen &$g, int $had) {
+    $g->steady = array_slice($g->steady, 0, $had);
+    $g->rows = array_filter($g->rows, fn($r) => $r->had < $had);
+}
+// The parts of `$a[$i]`, if they are kept.
+function row_of(Gen &$g, Expr $e): ?RowItem {
+    match ($e->kind) {
+        Index($x, $y) => {
+            $a = var_of($x);
+            $i = var_of($y);
+            if ($a == null || $i == null) { return null; }
+            $list = $g->local($a);
+            $at = $g->local($i);
+            if ($list == null || $at == null) { return null; }
+            $t = item_type(item_type($list->ty) ?? Ty::Void);
+            $index = $at->c;
+            $r = array_find($g->rows, fn($r) => $r->array == $list->c && $r->index == $index);
+            $s = $g->find_steady($list->c);
+            if ($r == null || $t == null || $s == null) { return null; }
+            $line = $g->line($e->pos);
+            $get = "$r->len = {$s->d}[$index]->len; $r->d = {$s->d}[$index]->d;";
+            $code = "if (unlikely(!$r->d)) { if (unlikely((uint64_t)$index >= (uint64_t)$s->len)) rt_panic_index(p, $line, $index, $s->len); $get }";
+            if ($g->is_fast && $g->fast->var != $index) {
+                if (!in_array($r->d, $g->fast->needs)) {
+                    $g->fast->needs[] = $r->d;
+                    $g->fast->before .= "if (!$r->d && (uint64_t)$index < (uint64_t)$s->len) { $get }\n";
+                }
+                $code = alt($code, "");
+            }
+            put(&$g, $code);
+            return new RowItem($r, $t);
+        }
+        default => return null,
+    }
+}
+// Copies a steady array first if something else uses it too.
+function unshare_steady(Gen &$g, string $m, Steady $s) {
+    $cap = $s->cap;
+    $room = $cap != null ? "$cap = $s->c->cap; " : "";
+    // The copy has the same items, and none of them was found to be used by nothing else before this.
+    $code = "if (unlikely(!$s->only)) { $s->only = true; if ($s->c->rc != 1) { $s->c = {$m}_copy(p, $s->c); $s->d = $s->c->d; $room} }";
+    if ($g->is_fast) {
+        $g->fast->needs[] = $s->only;
+        $code = alt($code, "");
+    }
+    put(&$g, $code);
+}
+
+// ---- Two versions of a loop ----
+
+// Before the body of a loop.
+function start_fast(Gen &$g, string $var, array<Stmt> $body) {
+    $f = no_fast();
+    $f->var = $var;
+    array<string, bool> $changed = [];
+    assigned($body, $g->muts, &$changed);
+    $f->changed = $changed;
+    array<string, bool> $names = [];
+    replaced($body, &$names);
+    foreach ($changed as $n => $x) {
+        $c = $g->local_int($n);
+        if ($c != null && !isset($names[$n])) { $f->totals[$c] = true; }
+    }
+    $g->fast = $f;
+    $g->is_fast = true;
+}
+// `$i`, `$i + 1` or `$i - 1`: what comes after the variable, or null for something else.
+struct Plus { Expr $e; int $by; }
+function plus(Expr $e): ?Plus {
+    match ($e->kind) {
+        Bin($op, $a, $b) => {
+            if ($op != "+" && $op != "-") { return null; }
+            $n = int_of($b);
+            if ($n == null) { return null; }
+            if ($n <= -(1 << 30) || $n >= 1 << 30) { return null; }
+            return new Plus($a, $op == "+" ? $n : -$n);
+        }
+        default => return null,
+    }
+}
+// How far an index is from the variable that the loop counts with.
+function offset(Gen $g, Expr $e): ?int {
+    if (!$g->is_fast) { return null; }
+    $p = var_of($e) != null ? new Plus($e, 0) : plus($e);
+    if ($p == null) { return null; }
+    $n = var_of($p->e);
+    if ($n == null) { return null; }
+    $l = $g->local($n);
+    if ($l == null) { return null; }
+    return $l->c == $g->fast->var ? $p->by : null;
+}
+// Crashes if the index, which `$e` gave, is not below `$len`. With `$steady` that stays the same in the loop around this.
+function check_index(Gen &$g, Expr $e, string $i, string $len, bool $steady, int $line) {
+    $code = "if (unlikely((uint64_t)$i >= (uint64_t)$len)) rt_panic_index(p, $line, $i, $len);";
+    if ($steady && $g->is_fast) {
+        $by = offset($g, $e);
+        if ($by != null) {
+            $g->fast->limits[] = new Limit($len, $by);
+            $code = alt($code, "");
+        } else {
+            // One that stays the same is looked at once.
+            $n = var_of($e);
+            $k = int_of($e);
+            ?string $same = null;
+            if ($k != null) { $same = "INT64_C($k)"; }
+            elseif ($n != null) { if (!isset($g->fast->changed[$n]) && !in_array($n, $g->fast->inside)) { $same = $g->local_int($n); } }
+            if ($same != null) {
+                $g->fast->needs[] = "(uint64_t)$same < (uint64_t)$len";
+                $code = alt($code, "");
+            }
+        }
+    }
+    put(&$g, $code);
+}
+// How many bits the number has, without its sign.
+function bit_count(int $n): int {
+    if ($n < 0) { if ($n +% 1 == -9223372036854775807) { return 64; } $n = -$n; }
+    $bits = 0;
+    while ($n > 0) { $n = $n >> 1; $bits++; }
+    return $bits;
+}
+// The type of an expression that needs no code to find out.
+function known_type(Gen $g, Expr $e): ?Ty {
+    match ($e->kind) {
+        Var($n) => { $l = $g->local($n); if ($l == null) { return null; } return $l->ty; }
+        Index($b, $i) => {
+            $t = known_type($g, $b);
+            if ($t == null) { return null; }
+            return match ($t) { Arr($x) => $x, Map($k, $x) => $x, default => null };
+        }
+        Field($b, $n) => {
+            $t = known_type($g, $b);
+            if ($t == null) { return null; }
+            $s = $g->struct_of($t);
+            if ($s == null) { return null; }
+            $f = array_find($s->fields, fn($f) => $f->name == $n);
+            if ($f == null) { return null; }
+            return $f->ty;
+        }
+        default => return null,
+    }
+}
+// How many bits any value of this has at most, without its sign, if that is known and few.
+function bits_of(Gen $g, Expr $e): ?int {
+    $r = bits_in($g, $e);
+    return $r <= 44 ? $r : null;
+}
+const MANY = 1000;
+function bits_in(Gen $g, Expr $e): int {
+    return match ($e->kind) {
+        Int($n) => bit_count($n),
+        Var($n) => bits_of_var($g, $n, $e),
+        Index($a, $b) => bits_of_type($g, $e),
+        Field($a, $n) => bits_of_type($g, $e),
+        Bin($op, $a, $b) => match ($op) {
+            "+", "-" => max(few_bits($g, $a), few_bits($g, $b)) + 1,
+            "*" => few_bits($g, $a) + few_bits($g, $b),
+            "&" => (int_of($a) ?? -1) >= 0 ? bit_count(int_of($a) ?? 0) : ((int_of($b) ?? -1) >= 0 ? bit_count(int_of($b) ?? 0) : max(few_bits($g, $a), few_bits($g, $b))),
+            "%" => (int_of($b) ?? 0) > 0 ? few_bits($g, $b) : MANY,
+            default => MANY,
+        },
+        Cond($c, $a, $b) => max(few_bits($g, $a), few_bits($g, $b)),
+        default => MANY,
+    };
+}
+function few_bits(Gen $g, Expr $e): int { return bits_of($g, $e) ?? MANY; }
+function bits_of_var(Gen $g, string $n, Expr $e): int {
+    $l = $g->local($n);
+    if ($g->is_fast && $l != null) {
+        $b = $g->fast->bits[$l->c] ?? -1;
+        if ($b >= 0) { return $b; }
+    }
+    return bits_of_type($g, $e);
+}
+function bits_of_type(Gen $g, Expr $e): int {
+    $t = known_type($g, $e);
+    if ($t == null) { return MANY; }
+    return match ($t) { Num($n, $s) => $n < 64 ? $n : MANY, default => MANY };
+}
+
+// What is written from here on goes into a text of its own, until `text_out` gives it.
+function text_in(Gen &$g) { $g->outs[] = $g->out; $g->out = ""; }
+function text_out(Gen &$g): string {
+    $code = $g->out;
+    $n = count($g->outs) - 1;
+    $g->out = $g->outs[$n];
+    $g->outs = array_slice($g->outs, 0, $n);
+    return $code;
+}
+function unique(array<string> $all): array<string> {
+    array<string> $out = [];
+    foreach (sort($all) as $s) { if (count($out) == 0 || $out[count($out) - 1] != $s) { $out[] = $s; } }
+    return $out;
+}
+function unique_limits(array<Limit> $all): array<Limit> {
+    array<Limit> $out = [];
+    $sorted = usort($all, fn($a, $b) => $a->len < $b->len ? -1 : ($b->len < $a->len ? 1 : $a->by - $b->by));
+    foreach ($sorted as $s) { if (count($out) == 0 || $out[count($out) - 1] != $s) { $out[] = $s; } }
+    return $out;
+}
+// Writes the quick part of a loop that counts from `$from` up to and without `$end`, by `$step`, and whose body was just
+// written into a text of its own. `$before` and `$after` go around the body, and run it while the variable is below `lim`.
+// Gives the careful version of the body.
+function quick_part(Gen &$g, string $from, string $end, string $step, string $before, string $after): string {
+    $body = text_out(&$g);
+    $f = $g->fast;
+    $g->is_fast = false;
+    // The tick is there in any case, and so are the checks where a loop does something that this does not see through.
+    // Looking things up in a map takes far longer than the checks, and C puts that into a loop only if it is there once.
+    $quick = version($body, true);
+    if (!array_any(array_keys($f->sums), fn($s) => isset($f->bad[$s])) && !str_contains($quick, "map_")) {
+        $needs = array_merge(["$from >= 0", "$end < INT64_C(1) << 62"], $f->needs);
+        if (parse_int($step) == null) { $needs[] = "$step > 0 && $step < INT64_C(1) << 40"; }
+        $limits = unique_limits($f->limits);
+        foreach ($limits as $l) { if ($l->by < 0) { $needs[] = "$from >= " . -$l->by; } }
+        foreach ($f->sums as $s => $x) { $needs[] = "$s < INT64_C(1) << 61 && $s > -(INT64_C(1) << 61)"; }
+        $all = implode(" && ", unique($needs));
+        put(&$g, "{\n{$f->before}if (likely($all)) {\nint64_t lim = $from + " . FAST_ROUNDS . " * $step;\nif (lim > $end) lim = $end;");
+        foreach ($limits as $l) { put(&$g, "if (lim > (int64_t)$l->len - ($l->by)) lim = (int64_t)$l->len - ($l->by);"); }
+        put(&$g, "if ($from < lim) {\n$before$quick{$after}continue;\n}\n}\n}");
+    }
+    return version($body, false);
+}
+
+struct Counting { string $var; string $end; string $by; }
+// `$i` in the step `$i += ...`, which has to be this name, and what is added.
+function step_of(array<Stmt> $step, string $name): ?Expr {
+    if (count($step) != 1) { return null; }
+    return match ($step[0]->kind) { Set($p, $op, $by) => $op == "+" && var_of($p) == $name ? $by : null, default => null };
+}
+function unchanged_int(Gen $g, string $n, array<string, bool> $changed): ?string { return isset($changed[$n]) ? null : $g->local_int($n); }
+// The variable that a loop counts with, what it stays below, and what is added in each round, all in C.
+function counting(Gen $g, Expr $c, array<Stmt> $body, array<Stmt> $step): ?Counting {
+    array<string, bool> $changed = [];
+    assigned($body, $g->muts, &$changed);
+    match ($c->kind) {
+        Bin($op, $x, $y) => {
+            $up = $op == "<" || $op == "<=";
+            if (!$up && $op != ">" && $op != ">=") { return null; }
+            $name = var_of($up ? $x : $y);
+            $end = $up ? $y : $x;
+            if ($name == null) { return null; }
+            $var = unchanged_int($g, $name, $changed);
+            $add = step_of($step, $name);
+            if ($var == null || $add == null) { return null; }
+            ?string $by = null;
+            $k = int_of($add);
+            $n = var_of($add);
+            if ($k != null) { if ($k >= 1 && $k < 1 << 30) { $by = "$k"; } }
+            elseif ($n != null) { if ($n != $name) { $by = unchanged_int($g, $n, $changed); } }
+            if ($by == null) { return null; }
+            $last = end_in_c($g, $end, $name, $changed);
+            if ($last == null) { return null; }
+            return new Counting($var, $op == "<=" || $op == ">=" ? "($last + 1)" : $last, $by);
+        }
+        default => return null,
+    }
+}
+function end_in_c(Gen $g, Expr $e, string $name, array<string, bool> $changed): ?string {
+    match ($e->kind) {
+        Bin($op, $a, $b) => {
+            if ($op != "+" && $op != "-" || int_of($b) == null) { return null; }
+            $x = end_part($g, $a, $name, $changed);
+            $y = end_part($g, $b, $name, $changed);
+            if ($x == null || $y == null) { return null; }
+            return "($x $op $y)";
+        }
+        default => return end_part($g, $e, $name, $changed),
+    }
+}
+function small_int(int $k): bool { return $k > -(1 << 60) && $k < 1 << 60; }
+function end_part(Gen $g, Expr $e, string $name, array<string, bool> $changed): ?string {
+    $k = int_of($e);
+    if ($k != null) { return small_int($k) ? "INT64_C($k)" : null; }
+    $n = var_of($e);
+    if ($n != null) { return $n != $name ? unchanged_int($g, $n, $changed) : null; }
+    $x = counted($e, "count");
+    if ($x != null) { return steady_len($g, $x); }
+    $x = counted($e, "strlen");
+    if ($x == null) { return null; }
+    $s = var_of($x);
+    if ($s == null) { return null; }
+    if (isset($changed[$s])) { return null; }
+    $l = $g->local($s);
+    if ($l == null) { return null; }
+    return $l->ty == Ty::Str ? "$l->c->len" : null;
+}
+// The length of an array that nothing is added to, in C.
+function steady_len(Gen $g, Expr $e): ?string {
+    $s = $g->steady_of($e);
+    if ($s == null) { return null; }
+    return $s->cap == null ? $s->len : null;
+}
+// A whole number that stays the same, in C.
+function same_int(Gen $g, Expr $e, array<string, bool> $changed): ?string {
+    $k = int_of($e);
+    if ($k != null) { return small_int($k) ? "INT64_C($k)" : null; }
+    $n = var_of($e);
+    if ($n != null) { return unchanged_int($g, $n, $changed); }
+    $x = counted($e, "count");
+    return $x != null ? steady_len($g, $x) : null;
+}
+
+// ---- Several columns at once ----
+
+// How many columns `columns` works out at once.
+const LANES = 8;
+struct Upward { string $name; string $end; }
+// `for` with a `<` and `++`: the variable, and what it stays below, in C.
+function upward(Gen $g, Expr $c, array<Stmt> $step, array<string, bool> $changed): ?Upward {
+    match ($c->kind) {
+        Bin($op, $i, $end) => {
+            $name = var_of($i);
+            if ($op != "<" && $op != "<=" || $name == null) { return null; }
+            $by = step_of($step, $name);
+            if ($by == null) { return null; }
+            if (int_of($by) != 1 || var_of($end) == $name) { return null; }
+            $e = same_int($g, $end, $changed);
+            if ($e == null) { return null; }
+            return new Upward($name, $op == "<=" ? "($e + 1)" : $e);
+        }
+        default => return null,
+    }
+}
+// An index in there: with the inner or the outer variable, or the same all the time.
+enum At { case Inner(int $by); case Outer(int $by); case Same(string $c); }
+struct Lane { string $c; bool $many; }
+struct Lanes {
+    string $outer;
+    string $inner;
+    array<string, bool> $changed;
+    // Values by name, and whether they are different for each column.
+    array<string, Lane> $values;
+    // What is done before the inner loop, and in it.
+    string $setup;
+    string $rounds;
+    // The inner variable stays below these after something is added.
+    array<Limit> $limits;
+}
+struct Total { string $name; string $c; }
+function float_of(Expr $e): ?float { return match ($e->kind) { Float($v) => $v, default => null }; }
+// Loops that work out a sum for each column, as when matrices are multiplied:
+//
+//     for ($j = 0; $j < $n; $j++) { $s = 0.0; for ($k = 0; $k < $n; $k++) { $s += $a[$i][$k] * $b[$k][$j]; } $r[] = $s; }
+//
+// This does LANES rounds of the outer loop at once, so that each row is read from left to right, which is what memory
+// and processors are made for. Each sum is added up in the same order as before, so the results are the same to the last bit.
+// Whatever could crash leaves this without having changed anything, and the loop goes on as it is written.
+function columns(Gen &$g, Expr $c, array<Stmt> $body, array<Stmt> $step): Result<bool, Error> {
+    array<string, bool> $changed = [];
+    assigned($body, $g->muts, &$changed);
+    $up = upward($g, $c, $step, $changed);
+    if ($up == null) { return Result::Ok(false); }
+    $outer_c = unchanged_int($g, $up->name, $changed);
+    if ($outer_c == null) { return Result::Ok(false); }
+    $n = 0;
+    while ($n < count($body) && match ($body[$n]->kind) {
+        Let($t, $x, $e) => ($t == null || $t == Ty::Float) && float_of($e) != null && $g->local($x) == null,
+        default => false,
+    }) { $n++; }
+    if ($n >= count($body)) { return Result::Ok(false); }
+    array<Stmt> $nest = match ($body[$n]->kind) { Block($b) => $b, default => [] };
+    $rest = array_slice($body, $n + 1);
+    if (count($nest) != 2) { return Result::Ok(false); }
+    $inner = "";
+    $start = int_expr(0, 0);
+    match ($nest[0]->kind) { Let($t, $x, $e) => { $inner = $x; $start = $e; } default => return Result::Ok(false), }
+    $cond = $c;
+    array<Stmt> $rounds = [];
+    array<Stmt> $inner_step = [];
+    match ($nest[1]->kind) { Loop($a, $b, $s) => { $cond = $a; $rounds = $b; $inner_step = $s; } default => return Result::Ok(false), }
+    if ($n == 0 || count($rest) == 0 || !brief($rest) || leaves($rest) || $g->local($inner) != null) { return Result::Ok(false); }
+    array<string, bool> $inside = [];
+    assigned($rounds, $g->muts, &$inside);
+    $fixed = $changed;
+    $fixed[$up->name] = true;
+    $in = upward($g, $cond, $inner_step, $fixed);
+    $from = same_int($g, $start, $fixed);
+    if ($in == null || $from == null) { return Result::Ok(false); }
+    if ($in->name != $inner || isset($inside[$inner])) { return Result::Ok(false); }
+    $id = new_id(&$g);
+    $l = new Lanes($up->name, $inner, $fixed, [], "", "", []);
+    array<Total> $totals = [];
+    for ($i = 0; $i < $n; $i++) {
+        match ($body[$i]->kind) {
+            Let($t, $x, $e) => {
+                $w = "w" . new_id(&$g);
+                $one = sci(float_of($e) ?? 0.0);
+                $l->setup .= "rt_v8 $w = { $one" . str_repeat(", $one", LANES - 1) . " };\n";
+                $totals[] = new Total($x, $w);
+            }
+            default => {}
+        }
+    }
+    foreach ($rounds as $s) {
+        $done = false;
+        match ($s->kind) {
+            Set($p, $op, $e) => {
+                $x = var_of($p);
+                $t = array_find($totals, fn($t) => $t->name == $x);
+                if ($t != null && ($op == "+" || $op == "-")) {
+                    $v = lane(&$g, &$l, $e, $id);
+                    if ($v != null) { $l->rounds .= "$t->c $op= $v->c;\n"; $done = true; }
+                }
+            }
+            Let($t, $x, $e) => {
+                if ($t == null && $g->local($x) == null && !array_any($totals, fn($t) => $t->name == $x) && !isset($l->values[$x])) {
+                    $v = lane(&$g, &$l, $e, $id);
+                    if ($v != null) {
+                        $w = "w" . new_id(&$g);
+                        $l->rounds .= ($v->many ? "rt_v8" : "double") . " $w = $v->c;\n";
+                        $l->values[$x] = new Lane($w, $v->many);
+                        $done = true;
+                    }
+                }
+            }
+            default => {}
+        }
+        if (!$done) { return Result::Ok(false); }
+    }
+    $limits = implode("", array_map(fn($x) => " || k$id + ($x->by) < 0 || e$id + ($x->by) > $x->len", unique_limits($l->limits)));
+    put(&$g, "{\nbool done$id = false;\ndo {\nif ($outer_c < 0 || $up->end >= INT64_C(1) << 62 || $outer_c + " . LANES . " > $up->end) break;\nint64_t k$id = $from, e$id = $in->end, r$id = 0;\nbool ok$id = true;\n"
+        . "if (k$id < e$id && (e$id >= INT64_C(1) << 62$limits)) break;\n{$l->setup}for (; k$id < e$id; k$id++) {\nif (unlikely(!(++r$id & " . (FAST_ROUNDS - 1) . "))) RT_TICK(p);\n{$l->rounds}}\nif (!ok$id) break;\nfor (int u$id = 0; u$id < " . LANES . "; u$id++)");
+    $before = scope_in(&$g);
+    foreach ($totals as $t) { declare_var(&$g, $t->name, Ty::Float, "{$t->c}[u$id]"); }
+    try gen_block(&$g, $rest);
+    $ends = try gen_scope(&$g, $step);
+    scope_out(&$g, $before, $ends);
+    $g->items = [];
+    put(&$g, "done$id = true;\n} while (0);\nif (done$id) continue;\n}");
+    return Result::Ok(true);
+}
+function lane_at(Gen $g, Lanes $l, Expr $e): ?At {
+    $p = match ($e->kind) { Bin($op, $a, $b) => plus($e), default => new Plus($e, 0) };
+    if ($p == null) { return null; }
+    $n = var_of($p->e);
+    if ($n != null) {
+        if ($n == $l->inner) { return At::Inner($p->by); }
+        if ($n == $l->outer) { return At::Outer($p->by); }
+    }
+    if ($p->by != 0) { return null; }
+    $c = same_int($g, $p->e, $l->changed);
+    if ($c == null) { return null; }
+    return At::Same($c);
+}
+// A float for all columns at once, and whether it is another one in each. None if this is not made for it.
+function lane(Gen &$g, Lanes &$l, Expr $e, int $id): ?Lane {
+    match ($e->kind) {
+        Float($v) => return new Lane(sci($v), false),
+        Var($n) => {
+            $v = $l->values[$n] ?? null;
+            if ($v != null) { return $v; }
+            $x = $g->local($n);
+            if ($x == null || isset($l->changed[$n])) { return null; }
+            if ($x->ty != Ty::Float) { return null; }
+            return new Lane($x->c, false);
+        }
+        Neg($a) => {
+            $v = lane(&$g, &$l, $a, $id);
+            if ($v == null) { return null; }
+            return new Lane("(-$v->c)", $v->many);
+        }
+        Bin($op, $a, $b) => {
+            if ($op != "+" && $op != "-" && $op != "*") { return null; }
+            $x = lane(&$g, &$l, $a, $id);
+            if ($x == null) { return null; }
+            $y = lane(&$g, &$l, $b, $id);
+            if ($y == null) { return null; }
+            return new Lane("($x->c $op $y->c)", $x->many || $y->many);
+        }
+        Index($a, $i) => {
+            $float = Ty::Arr(Ty::Float);
+            // The array of numbers: where it starts, its length, and whether it is another one in each round.
+            $d = "";
+            $len = "";
+            $moves = false;
+            match ($a->kind) {
+                Var($n) => {
+                    $x = $g->local($n);
+                    $s = $g->steady_of($a);
+                    if ($x == null || $s == null || isset($l->changed[$n])) { return null; }
+                    if ($x->ty != $float || $s->cap != null) { return null; }
+                    $d = $s->d;
+                    $len = $s->len;
+                }
+                Index($a, $row) => {
+                    $n = var_of($a);
+                    if ($n == null) { return null; }
+                    $x = $g->local($n);
+                    $s = $g->steady_of($a);
+                    if ($x == null || $s == null || isset($l->changed[$n])) { return null; }
+                    if ($x->ty != Ty::Arr($float) || $s->cap != null) { return null; }
+                    $r = "w" . new_id(&$g);
+                    $t = cty(&$g, $float);
+                    $at = lane_at($g, $l, $row);
+                    if ($at == null) { return null; }
+                    match ($at) {
+                        Inner($by) => {
+                            $l->limits[] = new Limit($s->len, $by);
+                            $l->rounds .= "$t$r = {$s->d}[k$id + ($by)];\n";
+                            $moves = true;
+                        }
+                        Same($i) => { $l->setup .= "if ((uint64_t)$i >= (uint64_t)$s->len) break;\n$t$r = {$s->d}[$i];\n"; }
+                        Outer($by) => return null,
+                    }
+                    $d = "{$r}->d";
+                    $len = "{$r}->len";
+                }
+                default => return null,
+            }
+            $at = lane_at($g, $l, $i);
+            if ($at == null) { return null; }
+            $outer = "";
+            $x = $g->local($l->outer);
+            if ($x != null) { $outer = $x->c; }
+            match ($at) {
+                Inner($by) => {
+                    // Its length is only known after the limits were looked at.
+                    lane_needs(&$l, $moves, $id, $moves ? "(uint64_t)(k$id + ($by)) < (uint64_t)$len" : "k$id >= e$id || (k$id + ($by) >= 0 && e$id + ($by) <= $len)");
+                    return new Lane("{$d}[k$id + ($by)]", false);
+                }
+                Outer($by) => {
+                    lane_needs(&$l, $moves, $id, "$outer + ($by) >= 0 && $outer + ($by) + " . LANES . " <= $len");
+                    return new Lane("(*(const rt_v8 *)($d + $outer + ($by)))", true);
+                }
+                Same($i) => {
+                    lane_needs(&$l, $moves, $id, "(uint64_t)$i < (uint64_t)$len");
+                    return new Lane("{$d}[$i]", false);
+                }
+            }
+        }
+        default => return null,
+    }
+}
+function lane_needs(Lanes &$l, bool $moves, int $id, string $ok) {
+    if ($moves) { $l->rounds .= "if (unlikely(!($ok))) { ok$id = false; break; }\n"; } else { $l->setup .= "if (!($ok)) break;\n"; }
+}
+// A number in C, with all of its digits: `1.5e0`.
+function sci(float $v): string {
+    $text = "$v";
+    if ($text == "INF") { return "inf"; }
+    if ($text == "-INF") { return "-inf"; }
+    if ($text == "NAN") { return "NaN"; }
+    $sign = "";
+    if (str_starts_with($text, "-")) { $sign = "-"; $text = substr($text, 1, strlen($text)); }
+    $parts = explode("e", strtolower($text));
+    $exp = count($parts) > 1 ? parse_int(ltrim($parts[1], "+")) ?? 0 : 0;
+    $both = explode(".", $parts[0]);
+    $digits = $both[0] . (count($both) > 1 ? $both[1] : "");
+    $exp += strlen($both[0]) - 1;
+    while (strlen($digits) > 1 && str_starts_with($digits, "0")) { $digits = substr($digits, 1, strlen($digits)); $exp--; }
+    $digits = rtrim($digits, "0");
+    if ($digits == "") { return "{$sign}0e0"; }
+    return $sign . substr($digits, 0, 1) . (strlen($digits) > 1 ? "." . substr($digits, 1, strlen($digits)) : "") . "e$exp";
+}
+
+// ---- Structs in arrays ----
+
+// The struct at `$array[index]`, as a position in `$g->items`.
+function item_at(Gen &$g, Steady $s, Ty $elem, Expr $index): Result<int, Error> {
+    $line = $g->line($index->pos);
+    $v = try expr_as(&$g, $index, Ty::Int);
+    $n = var_of($index);
+    $lasting = int_of($index) != null || ($n != null ? $g->local_int($n) != null : false);
+    $i = $lasting ? $v->c : tmp(&$g, Ty::Int, $v->c);
+    foreach ($g->items as $at => $x) { if ($x->array == $s->c && $x->index == $i) { return Result::Ok($at); } }
+    check_index(&$g, $index, $i, $s->len, $s->cap == null, $line);
+    $ptr = tmp(&$g, $elem, "{$s->d}[$i]");
+    $g->items[] = new Item($s->c, $i, $ptr, false);
+    return Result::Ok(count($g->items) - 1);
+}
+struct Found { Steady $s; Ty $ty; int $at; }
+// The same, for `$array[index]->field` as a whole, if the array is steady and holds structs.
+function item_of(Gen &$g, Expr $e): Result<?Found, Error> {
+    match ($e->kind) {
+        Index($b, $i) => {
+            $s = $g->steady_of($b);
+            $n = var_of($b);
+            if ($s == null || $n == null) { return Result::Ok(null); }
+            $l = $g->local($n);
+            if ($l == null) { return Result::Ok(null); }
+            $t = item_type($l->ty);
+            if ($t == null) { return Result::Ok(null); }
+            if (!$g->is_struct($t) || !$g->heap($t)) { return Result::Ok(null); }
+            $at = try item_at(&$g, $s, $t, $i);
+            return Result::Ok(new Found($s, $t, $at));
+        }
+        default => return Result::Ok(null),
+    }
+}
+// Something else may use the items of this array from now on.
+function spread(Gen &$g, Expr $array) {
+    $s = $g->steady_of($array);
+    if ($s != null) { $g->items = array_map(fn($i) => $i->array == $s->c ? $i with { only: false } : $i, $g->items); }
+}

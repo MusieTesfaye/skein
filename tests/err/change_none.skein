@@ -1,0 +1,1 @@
+function f(int $a) { echo $a; } function main() { $x = 1; f(&$x); } // error: leave out the `&`

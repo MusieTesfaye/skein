@@ -1,0 +1,45 @@
+// Sums for several columns at once have to be the same, to the last bit, as one after another.
+function mul(array<array<float>> $a, array<array<float>> $b, int $n): array<array<float>> {
+    array<array<float>> $c = [];
+    for ($i = 0; $i < $n; $i++) {
+        array<float> $r = [];
+        for ($j = 0; $j < $n; $j++) { $s = 0.0; for ($k = 0; $k < $n; $k++) { $s += $a[$i][$k] * $b[$k][$j]; } $r[] = $s; }
+        $c[] = $r;
+    }
+    return $c;
+}
+function cell(array<array<float>> $a, array<array<float>> $b, int $i, int $j, int $n): float {
+    $s = 0.0; $k = 0;
+    while ($k < $n) { $s = $s + $a[$i][$k] * $b[$k][$j]; $k = $k + 1; }
+    return $s;
+}
+function blur(array<float> $in, array<float> $weights): array<float> {
+    $out = $in; $n = count($in) - count($weights); $m = count($weights);
+    for ($j = 0; $j < $n; $j++) { $s = 0.5; $t = 1.0; for ($k = 0; $k < $m; $k++) { $w = $weights[$k] * 0.25; $s += $in[$j] * $w; $t -= $w; } $out[$j] = $s * $t; }
+    return $out;
+}
+function short_row(array<array<float>> $a, int $n): float {
+    $all = 0.0;
+    for ($j = 0; $j < $n; $j++) { $s = 0.0; for ($k = 0; $k < count($a); $k++) { $s += $a[$k][$j]; } $all += $s; }
+    return $all;
+}
+function crashes(int $n) { echo short_row([range_of(20), range_of(12), range_of(20)], $n) > 0 ? "sum " : "none "; }
+function range_of(int $n): array<float> { return array_map(fn($i) => $i * 1.0, range(1, $n)); }
+function main() receives string {
+    foreach ([1, 7, 8, 9, 16, 37] as $n) {
+        $a = array_map(fn($i) => array_map(fn($j) => 1.0 / ($i * 3 + $j + 1), range(0, $n - 1)), range(0, $n - 1));
+        $b = array_map(fn($i) => array_map(fn($j) => 0.1 * ($i - $j), range(0, $n - 1)), range(0, $n - 1));
+        $c = mul($a, $b, $n); $same = true;
+        for ($i = 0; $i < $n; $i++) { for ($j = 0; $j < $n; $j++) { if ($c[$i][$j] != cell($a, $b, $i, $j, $n)) { $same = false; } } }
+        echo $same ? "same " : "other ";
+    }
+    echo "\n";
+    $in = range_of(50); $weights = [0.1, 0.2, 0.3]; $out = blur($in, $weights); $same = true;
+    foreach ($in as $j => $x) { $s = 0.5; $t = 1.0; foreach ($weights as $q) { $w = $q * 0.25; $s = $s + $x * $w; $t = $t - $w; } if ($out[$j] != ($j < 47 ? $s * $t : $x)) { $same = false; } }
+    echo $same ? "same" : "other", "\n";
+    foreach ([12, 13] as $n) { $p = spawn crashes($n); monitor($p, "ended"); receive { $m => { echo $m, "\n"; } } }
+}
+// out: same same same same same same 
+// out: same
+// out: sum ended
+// out: ended

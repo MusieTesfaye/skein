@@ -1,0 +1,1 @@
+interface Z { static function f(); } function main() {} // error: its methods cannot be static

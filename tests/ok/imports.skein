@@ -1,0 +1,12 @@
+import "lib/math.skein";
+import "greet/greet.skein";
+const NAMES = ["a", "b"];
+enum T { case A; case B; }
+// A program can have functions with names from the standard library.
+function trim(string $s): string { return "mine"; }
+function main() {
+    echo plus(1), " ", BASE, " ", greet(), ", ", greet("Bo"), "\n";
+    echo trim("x"), " ", implode("+", NAMES), " ", array_first([T::B]) == T::B, "\n";
+}
+// out: 9 7 hello you, hello Bo
+// out: mine a+b true

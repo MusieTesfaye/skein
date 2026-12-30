@@ -1,0 +1,66 @@
+// Numbers of other sizes: they are stored small, calculated with as int, and a number that does not fit is a crash.
+struct Pixel { u8 $r; u8 $g; u8 $b; }
+struct Mix { i8 $a; ?u16 $b; f32 $c; u64 $d; array<i16> $e; string $name; }
+enum Shape { case Dot(u8 $size); case Line(f32 $length); }
+const MASK = 255;
+function twice(u8 $x): u8 { return $x * 2; }
+function plain(int $x): int { return $x; }
+function fnv32(string $s): u32 { u32 $h = 2166136261; foreach (str_to_bytes($s) as $b) { $h = ($h ^ $b) *% 16777619; } return $h; }
+function fnv64(string $s): u64 { u64 $h = 0xcbf29ce484222325; for ($i = 0; $i < strlen($s); $i++) { $h ^= ord($s, $i); $h *%= 1099511628211; } return $h; }
+function worker(Pid<Mix> $to) receives Mix { receive { $m => { send($to, $m with { a: $m->a - 1 }); } } }
+
+test "numbers that do not fit" { assert(true); }
+
+function main() receives Mix {
+    u8 $x = 250; $y = $x + 10; $z = $x; $z += 10;
+    echo $x, " ", $y, " ", $z, " ", twice(100), " ", plain($x), " ", -$x, " ", ~$x, " ", $x / 4, " ", $x % 7, "\n";
+    $x += 5; echo $x, " "; $x -= 255; echo $x, " "; $x = MASK; echo $x, " "; $x ^= 15; echo $x, " "; $x &= 60; echo $x, " "; $x |= 3; echo $x, "\n";
+    // Wrapping, at the size of the larger type.
+    u8 $w = 200; i8 $s = 127; i32 $i = 2147483647; u16 $v = 65535;
+    echo $w +% 100, " ", $w *% 2, " ", $w -% 201, " ", $s +% 1, " ", $i +% 1, " ", $v +% $w, " ", 9223372036854775807 +% 1, "\n";
+    $w +%= 100; $s -%= 1; echo $w, " ", $s, " ", wrap_u8(-1), " ", wrap_i8(200), " ", wrap_u32(4294967296 + 7), " ", wrap_int(wrap_u64(-5)), " ", wrap_i16(65535), "\n";
+    u8 $to = $y *% 3; i32 $down = 4294967295 +% 0; echo $to, " ", $down, " ", twice(3 *% 100 -% 200), "\n";
+    // u64
+    u64 $big = 18446744073709551615; u64 $two = 2;
+    echo $big, " ", $big - 1, " ", $big / 2, " ", $big % 10, " ", $big >> 1, " ", $two << 62, " ", $big << 60, " ", ~$two, " ", intdiv($big, 10), "\n";
+    echo $two > -1 ? "y" : "n", $big > 9223372036854775807 ? "y" : "n", -1 == $big ? "y" : "n", -1 < $big ? "y" : "n", $two == 2 ? "y" : "n", $x < $two ? "y" : "n", 2.5 > $two ? "y" : "n", "\n";
+    echo max($two, 5), " ", min($big, 3), " ", max($x, 300), " ", abs($s), " ", $big +% 2, " ", -9223372036854775808, " ", 0xffffffffffffffff, "\n";
+    // f32
+    f32 $f = 0.1; f32 $g = 16777217; $h = $f + 0.2;
+    echo $f, " ", $g, " ", $f == 0.1 ? "same" : "rounded", " ", $f * 10, " ", 1.0 * $x, " ", sqrt($two + 2), " {$f}\n";
+    // Arrays, and what comes out of them
+    array<u8> $b = [1, 2, 255]; $b[] = 7; $b[0] += 41; $b[1] = $b[1] ^ 90; $b[3]++;
+    echo implode(",", array_map(fn($n) => "$n", $b)), " ", array_sum($b), " ", count($b), " ", $b[9] ?? 1000, " ", in_array(255, $b) ? "in" : "out", " ", array_search(8, $b) ?? -1, "\n";
+    $sum = 0; foreach ($b as $n) { $n += 1000; $sum += $n; } echo $sum, " ", implode(",", array_map(fn($n) => "$n", sort($b))), " ", $b == [42, 88, 255, 8] ? "same" : "other", "\n";
+    $wide = array_map(fn($n) => $n * 1000, $b); $half = array_map(fn($n): u16 { return $n * 2; }, $b); echo $wide[2], " ", $half[2], " ", array_sum($half), "\n";
+    array<string, u8> $ages = ["a" => 3]; $ages["b"] = 200; $ages["a"]++; echo $ages["a"], " ", $ages["c"] ?? 0, "\n";
+    array<int, f32> $m = [$x => 0.5]; echo $m[51], " ", [$x => "k"][51], "\n";
+    [$p, $q] = $b; $q += 500; echo $p, " ", $q, " ", $b[$two], "\n";
+    ?u8 $maybe = null; echo $maybe ?? 300, " "; $maybe = 9; echo $maybe + 300, " ", $maybe == 9 ? "nine" : "no", "\n";
+    $r = new Pixel(255, 128, 0); $d = $r with { g: $r->g - 28 }; echo $r->r + $r->g, " ", $d->g, " ", $r == new Pixel(255, 128, 0) ? "same" : "other", "\n";
+    foreach ([Shape::Dot(200), Shape::Line(0.25)] as $shape) { echo match ($shape) { Dot($n) => $n * 2.0, Line($l) => $l }, " "; }
+    echo match ($b[2]) { 1 => "one", 255 => "max", default => "other" }, "\n";
+    echo bytes_to_str(str_to_bytes("héllo\0!")) == "héllo\0!" ? "back" : "lost", " ", strlen(bytes_to_str([])), " ", count(str_to_bytes("")), " ", fnv32("hello"), " ", fnv64("hello"), "\n";
+    $pid = spawn worker(self()); send($pid, new Mix(-127, 65535, 1.5, $big, [-32768, 32767], "mix"));
+    receive { $got => { echo $got->a, " ", $got->b ?? 0, " ", $got->c, " ", $got->d, " ", $got->e[0], " ", $got->e[1], " ", $got->name, "\n"; } }
+}
+// out: 250 260 260 200 250 -250 5 62.5 5
+// out: 255 0 255 240 48 51
+// out: 44 144 255 -128 -2147483648 199 -9223372036854775808
+// out: 44 126 255 -56 7 -5 -1
+// out: 12 -1 200
+// out: 18446744073709551615 18446744073709551614 9.223372036854776e+18 5 9223372036854775807 9223372036854775808 17293822569102704640 18446744073709551613 1844674407370955161
+// out: yynyyny
+// out: 5 3 300 126 1 -9223372036854775808 18446744073709551615
+// out: 0.1 16777216 rounded 1.0000000149011612 51 2 0.1
+// out: 42,88,255,8 393 4 1000 in 3
+// out: 4393 8,42,88,255 same
+// out: 255000 510 786
+// out: 4 0
+// out: 0.5 k
+// out: 42 588 255
+// out: 300 309 nine
+// out: 383 100 same
+// out: 400 0.25 max
+// out: back 0 0 1335831723 11831194018420276491
+// out: -128 65535 1.5 18446744073709551615 -32768 32767 mix

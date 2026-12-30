@@ -1,0 +1,745 @@
+// Expressions in C.
+import "types.skein";
+import "loops.skein";
+import "stmts.skein";
+import "calls.skein";
+import "arms.skein";
+
+function plain(string $c, Ty $ty): Result<Val, Error> { return Result::Ok(new Val($c, $ty, false)); }
+function null_val(): Val { return new Val("0", Ty::Null, false); }
+function void_val(): Val { return new Val("", Ty::Void, false); }
+function no_value(int $pos): Result<Val, Error> { return fail($pos, "this gives no value"); }
+
+function gen_expr(Gen &$g, Expr $e, ?Ty $want): Result<Val, Error> {
+    if (!$g->muts) { return expr_in_c(&$g, $e, $want); }
+    $v = try expr_in_c(&$g, $e, $want);
+    if (match ($e->kind) {
+        Cond($a, $b, $c) => true,
+        Bin($op, $a, $b) => $op == "&&" || $op == "||" || $op == "??",
+        Match($s, $a) => true,
+        Receive($a, $b) => true,
+        Safe($a, $n, $b) => true,
+        default => false,
+    }) { handed_out(&$g, $e); }
+    if (!$g->guard || $v->own || match ($v->ty) { Void => true, Never => true, Null => true, Ref($t) => true, default => false } || literal_of($v) != null) { return Result::Ok($v); }
+    $c = own_val(&$g, $v);
+    return Result::Ok(val(&$g, $v->ty, $c));
+}
+function wanted(?Ty $want): Ty { return $want == null ? Ty::Void : inner($want); }
+// The variable itself, even where it is known not to be null, or what the expression gives.
+function raw_expr(Gen &$g, Expr $e): Result<Val, Error> {
+    $n = var_of($e);
+    if ($n != null) {
+        $l = $g->local($n);
+        if ($l != null) { return plain($l->c, $l->ty); }
+    }
+    return gen_expr(&$g, $e, null);
+}
+function expr_in_c(Gen &$g, Expr $e, ?Ty $want): Result<Val, Error> {
+    match ($e->kind) {
+        Int($v) => return plain("INT64_C($v)", Ty::Int),
+        Big($v) => return plain("UINT64_C($v)", U64),
+        Float($v) => return plain(sci($v), Ty::Float),
+        Bool($v) => return plain($v ? "true" : "false", Ty::Bool),
+        Null => return plain("0", Ty::Null),
+        Str($pieces) => {
+            array<Val> $parts = [];
+            foreach ($pieces as $p) {
+                match ($p) {
+                    Lit($s) => { $v = literal(&$g, $s); $parts[] = $v; }
+                    Code($e) => {
+                        $v = try gen_expr(&$g, $e, null);
+                        $t = try text_part(&$g, $v, $e->pos, count($pieces) > 1);
+                        $parts[] = $t;
+                    }
+                }
+            }
+            if (count($parts) == 0) { return Result::Ok(literal(&$g, "")); }
+            return Result::Ok(count($parts) == 1 ? $parts[0] : concat(&$g, $parts));
+        }
+        Var($n) => {
+            $l = $g->local($n);
+            if ($l == null) {
+                return fail($e->pos, $n == "this" ? "there is no `\$this` here: only methods have one, and not the static ones"
+                    : "`\$$n` has no value here (a variable lives until the end of the block it was first set in)");
+            }
+            if (is_opt($l->ty) && isset($g->known[$l->c])) { return plain($g->heap($l->ty) ? $l->c : "$l->c.v", inner($l->ty)); }
+            return plain($l->c, $l->ty);
+        }
+        Mut($n) => {
+            if ($n == "this") { return fail($e->pos, "`\$this` cannot be changed: return a changed copy, made with `\$this with { ... }`"); }
+            $l = $g->local($n);
+            if ($l == null) { return fail($e->pos, "`\$$n` has no value here, so there is nothing to change"); }
+            return plain("&$l->c", Ty::Ref($l->ty));
+        }
+        List($items) => return gen_list(&$g, $e, $items, wanted($want)),
+        Map($items) => return gen_map(&$g, $items, wanted($want)),
+        New($name, $args) => return gen_new(&$g, $e, $name, $args, $want),
+        Case($of, $case, $args) => return gen_case(&$g, $e, $of, $case, $args, $want),
+        Const($name) => {
+            $c = $g->consts[$name] ?? null;
+            if ($c == null) { return fail($e->pos, "there is no constant `$name` (a variable starts with `\$`)"); }
+            return gen_expr(&$g, $c, $want);
+        }
+        Lambda($l) => return gen_lambda(&$g, $l, $want, $e->pos),
+        Ref($name) => {
+            $f = try $g->find($name, $e->pos);
+            if (array_any($f->params, fn($p) => match ($p->ty) { Ref($t) => true, default => false })) {
+                return fail($e->pos, "`$name()` changes a variable of its caller, so it can only be called");
+            }
+            $typed = count($f->generics) == 0;
+            array<LambdaParam> $params = [];
+            array<Expr> $args = [];
+            foreach ($f->params as $i => $p) {
+                $params[] = new LambdaParam($typed ? $p->ty : null, "a$i");
+                $args[] = var_expr("a$i", $e->pos);
+            }
+            return gen_lambda(&$g, new Lambda($params, $typed ? $f->ret : null, Body::One(new Expr(Ex::Call($name, $args), $e->pos))), $want, $e->pos);
+        }
+        Safe($a, $name, $rest) => return gen_safe(&$g, $e, $a, $name, $rest),
+        Named($n, $v) => return fail($e->pos, "arguments only have names for functions that are declared with `function`: not for built-in ones, and not for those in a variable"),
+        Try($x) => return fail($e->pos, "`try` can return, so it has to come first: `\$x = try ...;`, `return try ...;` or `try ...;`"),
+        Apply($f, $args) => {
+            $to = try gen_expr(&$g, $f, null);
+            return apply(&$g, $to, $args, $e->pos);
+        }
+        Call($name, $args) => return gen_named_call(&$g, $e, $name, $args, $want),
+        Method($obj, $name, $args) => return gen_method(&$g, $e, $obj, $name, $args, $want),
+        Field($obj, $name) => {
+            $f = try item_of(&$g, $obj);
+            if ($f != null) {
+                $ty = try field_ty($g, $f->ty, $name, $e->pos);
+                return plain($g->items[$f->at]->ptr . "->f_$name", $ty);
+            }
+            $o = try gen_expr(&$g, $obj, null);
+            $ty = try field_ty($g, $o->ty, $name, $e->pos);
+            return Result::Ok(part_of(&$g, $o, $o->c . $g->dot($o->ty) . "f_$name", $ty));
+        }
+        Index($obj, $i) => return gen_index(&$g, $e, $obj, $i),
+        With($obj, $fields) => return gen_with(&$g, $e, $obj, $fields),
+        Not($a) => {
+            $v = try expr_as(&$g, $a, Ty::Bool);
+            return plain("(!$v->c)", Ty::Bool);
+        }
+        Flip($a) => {
+            $v = try gen_expr(&$g, $a, null);
+            if (!is_whole($v->ty)) { return fail($e->pos, "`~` needs a whole number, found " . show($v->ty)); }
+            return plain("((" . $g->c_type($v->ty) . ")~$v->c)", $v->ty);
+        }
+        Neg($a) => {
+            match ($a->kind) {
+                Int($v) => { if ($v > 0) { return plain("INT64_C(-$v)", Ty::Int); } }
+                Big($v) => { if ("$v" == "9223372036854775808") { return plain("INT64_MIN", Ty::Int); } }
+                default => {}
+            }
+            $v = try gen_expr(&$g, $a, null);
+            $v = try loose(&$g, $v, $a->pos);
+            if ($v->ty == Ty::Int) { return Result::Ok(val(&$g, Ty::Int, "rt_sub(p, " . $g->line($e->pos) . ", 0, $v->c)")); }
+            if ($v->ty == Ty::Float) { return plain("(-$v->c)", Ty::Float); }
+            return fail($e->pos, "`-` needs a number, found " . show($v->ty));
+        }
+        Bin($op, $a, $b) => return gen_binary(&$g, $op, $a, $b, $e->pos, $want),
+        Cond($c, $a, $b) => {
+            $v = try expr_as(&$g, $c, Ty::Bool);
+            $known = $g->known;
+            learn(&$g, $c, true);
+            $items = aside_in(&$g);
+            $x = try gen_expr(&$g, $a, $want);
+            $x_code = aside_out(&$g, $items);
+            $g->known = $known;
+            learn(&$g, $c, false);
+            $items = aside_in(&$g);
+            $y = try gen_expr(&$g, $b, $want);
+            $y_code = aside_out(&$g, $items);
+            $g->known = $known;
+            $ty = join($x->ty, $y->ty, $want);
+            if ($ty == Ty::Void || $ty == Ty::Null) { return no_value($e->pos); }
+            $r = dest(&$g, $ty);
+            put(&$g, "if ($v->c) {\n$x_code");
+            try store(&$g, $r, $x, $a->pos);
+            put(&$g, "} else {\n$y_code");
+            try store(&$g, $r, $y, $b->pos);
+            put(&$g, "}");
+            return Result::Ok($r);
+        }
+        Match($subject, $arms) => {
+            $d = value_dest(&$g, $want);
+            $items = aside_in(&$g);
+            $ends = try match_arms(&$g, $subject, $arms, $e->pos, &$d);
+            $code = aside_out(&$g, $items);
+            return arms_value(&$g, $d, $ends, $code, $e->pos);
+        }
+        Receive($arms, $after) => {
+            $d = value_dest(&$g, $want);
+            $items = aside_in(&$g);
+            $ends = try receive_arms(&$g, $arms, $after, $e->pos, &$d);
+            $code = aside_out(&$g, $items);
+            return arms_value(&$g, $d, $ends, $code, $e->pos);
+        }
+        Spawn($name, $args) => return gen_spawn(&$g, $name, $args, false, $e->pos),
+    }
+}
+function no_type(Ty $t): bool { return $t == Ty::Null || $t == Ty::Void || $t == Ty::Never; }
+function gen_list(Gen &$g, Expr $e, array<Expr> $items, Ty $want): Result<Val, Error> {
+    ?Ty $elem = null;
+    match ($want) {
+        Arr($t) => { $elem = $t; }
+        Map($k, $v) => {
+            if (count($items) == 0) {
+                reg(&$g, $want);
+                return Result::Ok(val(&$g, $want, mangle($want) . "_new(p)"));
+            }
+        }
+        default => {}
+    }
+    array<string> $vals = [];
+    foreach ($items as $i) {
+        $v = try gen_expr(&$g, $i, $elem);
+        $t = $elem ?? $v->ty;
+        $elem = $t;
+        if (no_type($t)) { return fail($i->pos, "write the type of the array, such as `array<?int> \$x = [...]`"); }
+        $v = try fit(&$g, $v, $t, $i->pos);
+        $c = own_val(&$g, $v);
+        $vals[] = $c;
+    }
+    if ($elem == null) { return fail($e->pos, "write the type of an empty array, such as `array<int> \$x = []`"); }
+    $ty = Ty::Arr($elem);
+    reg(&$g, $ty);
+    $r = val(&$g, $ty, mangle($ty) . "_new(p, " . count($vals) . ")");
+    foreach ($vals as $i => $v) { put(&$g, "$r->c->d[$i] = $v;"); }
+    put(&$g, "$r->c->len = " . count($vals) . ";");
+    return Result::Ok($r);
+}
+struct KeyVal { Val $k; string $v; }
+function gen_map(Gen &$g, array<Pair> $items, Ty $want): Result<Val, Error> {
+    ?Ty $kt = null;
+    ?Ty $vt = null;
+    match ($want) { Map($k, $v) => { $kt = $k; $vt = $v; } default => {} }
+    array<KeyVal> $vals = [];
+    foreach ($items as $x) {
+        $k = try gen_expr(&$g, $x->key, null);
+        $k = try loose(&$g, $k, $x->key->pos);
+        $v = try gen_expr(&$g, $x->value, $vt);
+        $a = $kt ?? $k->ty;
+        $b = $vt ?? $v->ty;
+        $kt = $a;
+        $vt = $b;
+        if ($a != Ty::Int && $a != Ty::Str) { return fail($x->key->pos, "array keys are int or string, found " . show($a)); }
+        if (no_type($b)) { return fail($x->value->pos, "write the type of the array, such as `array<string, ?int> \$x = [...]`"); }
+        $k = try fit(&$g, $k, $a, $x->key->pos);
+        $v = try fit(&$g, $v, $b, $x->value->pos);
+        $c = own_val(&$g, $v);
+        $vals[] = new KeyVal($k, $c);
+    }
+    $t = mangle($vt ?? Ty::Void);
+    $ty = Ty::Map($kt ?? Ty::Int, $vt ?? Ty::Void);
+    reg(&$g, $ty);
+    $m = mangle($ty);
+    $r = val(&$g, $ty, "{$m}_new(p)");
+    foreach ($vals as $x) {
+        put(&$g, "{ bool fresh; int64_t i = {$m}_slot(p, $r->c, {$x->k->c}, &fresh); if (!fresh) rel_$t(p, $r->c->e[i].v); $r->c->e[i].v = $x->v; }");
+        drop_val(&$g, $x->k);
+    }
+    return Result::Ok($r);
+}
+function own_all(Gen &$g, array<Val> $vals): array<string> {
+    array<string> $out = [];
+    foreach ($vals as $v) { $c = own_val(&$g, $v); $out[] = $c; }
+    return $out;
+}
+function gen_new(Gen &$g, Expr $e, string $name, array<Given> $args, ?Ty $want): Result<Val, Error> {
+    if (isset($g->interfaces[$name])) { return fail($e->pos, "`$name` is an interface: make a struct that implements it"); }
+    $s = $g->structs[$name] ?? null;
+    if ($s == null) { return fail($e->pos, "there is no struct `$name`"); }
+    if (count($s->hidden) > 0 && !visible($g->units, $s->pos, $e->pos)) {
+        return fail($e->pos, "`$name` has private fields, so only code in " . owner($g->units, $s->pos) . " can make one with `new`");
+    }
+    $order = array_map(fn($f) => -1, $s->fields);
+    foreach ($args as $i => $a) {
+        $n = $a->name;
+        $at = $i < count($s->fields) ? $i : -1;
+        if ($n != null) {
+            $at = -1;
+            foreach ($s->fields as $k => $f) { if ($f->name == $n) { $at = $k; break; } }
+        }
+        if ($at < 0) { return fail($a->value->pos, "`$name` has no such field: it has " . names_of($s->fields)); }
+        if ($order[$at] >= 0) { return fail($a->value->pos, "`{$s->fields[$at]->name}` is given twice"); }
+        $order[$at] = $i;
+    }
+    $missing = array_search(-1, $order);
+    if ($missing != null) { return fail($e->pos, "`{$s->fields[$missing]->name}` of `$name` is missing"); }
+    try unsealed($g, Ty::Named($name, []), $e->pos);
+    // In the order in which they are written, since that is the order in which they are worked out.
+    array<Ty> $types = [];
+    foreach ($args as $i => $a) { $types[] = $s->fields[array_search($i, $order) ?? 0]->ty; }
+    $whole = whole_type($name, $s->generics);
+    $r = try arguments(&$g, $s->generics, $s->bounds, $types, $whole, array_map(fn($a) => $a->value, $args), $want, true, $e->pos);
+    $ty = subst($whole, $r->types);
+    try valid($g, $ty, $e->pos);
+    $vals = own_all(&$g, $r->vals);
+    $m = mangle($ty);
+    if (!$g->heap($ty)) {
+        reg(&$g, $ty);
+        $fields = "";
+        foreach ($s->fields as $k => $f) { $fields .= ".f_$f->name = {$vals[$order[$k]]}, "; }
+        return Result::Ok(val(&$g, $ty, "($m){ $fields}"));
+    }
+    $new = val(&$g, $ty, "rt_alloc(p, sizeof($m))");
+    put(&$g, "$new->c->rc = 1;");
+    foreach ($s->fields as $k => $f) { put(&$g, "$new->c->f_$f->name = {$vals[$order[$k]]};"); }
+    return Result::Ok($new);
+}
+function gen_case(Gen &$g, Expr $e, string $of, string $case, array<Expr> $args, ?Ty $want): Result<Val, Error> {
+    $d = $g->enums[$of] ?? null;
+    if ($d == null) { return fail($e->pos, "there is no enum `$of`"); }
+    $tag = -1;
+    foreach ($d->cases as $i => $c) { if ($c->name == $case) { $tag = $i; break; } }
+    if ($tag < 0) { return fail($e->pos, "`$of` has no case `$case`"); }
+    $fields = $d->cases[$tag]->fields;
+    $o = try in_order("$of::$case", $fields, [], $args, $e->pos);
+    $whole = whole_type($of, $d->generics);
+    $r = try arguments(&$g, $d->generics, $d->bounds, array_map(fn($i) => $fields[$i]->ty, $o->order), $whole, $o->args, $want, true, $e->pos);
+    $ty = subst($whole, $r->types);
+    try valid($g, $ty, $e->pos);
+    $m = mangle($ty);
+    reg(&$g, $ty);
+    if (count($fields) == 0) { return plain("(&{$m}_$case)", $ty); }
+    $vals = own_all(&$g, $r->vals);
+    $new = val(&$g, $ty, "rt_alloc(p, sizeof($m))");
+    put(&$g, "$new->c->rc = 1;\n$new->c->tag = $tag;");
+    foreach ($o->order as $k => $i) { put(&$g, "$new->c->u.c_$case.a$i = {$vals[$k]};"); }
+    return Result::Ok($new);
+}
+function gen_safe(Gen &$g, Expr $e, Expr $a, string $name, Expr $rest): Result<Val, Error> {
+    $o = try raw_expr(&$g, $a);
+    if (!is_opt($o->ty)) { return fail($e->pos, show($o->ty) . " is never null here, so write `->`"); }
+    $t = inner($o->ty);
+    $c = own_val(&$g, $o);
+    $c = tmp(&$g, $o->ty, $c);
+    $there = $g->present($t, $c);
+    $items = aside_in(&$g);
+    $g->scopes[] = [new Local($name, $g->heap($t) ? $c : "$c.v", $t, false)];
+    $v = try gen_expr(&$g, $rest, null);
+    $g->scopes = array_slice($g->scopes, 0, count($g->scopes) - 1);
+    $code = aside_out(&$g, $items);
+    $whole = new Val($c, $o->ty, true);
+    if ($v->ty == Ty::Void || $v->ty == Ty::Never) {
+        put(&$g, "if ($there) {\n$code}");
+        drop_val(&$g, $whole);
+        return Result::Ok(void_val());
+    }
+    if ($v->ty == Ty::Null) { return no_value($e->pos); }
+    $ty = is_opt($v->ty) ? $v->ty : Ty::Opt($v->ty);
+    reg(&$g, $ty);
+    $r = dest(&$g, $ty);
+    put(&$g, "if ($there) {\n$code");
+    try store(&$g, $r, $v, $e->pos);
+    put(&$g, "} else {");
+    try store(&$g, $r, null_val(), $e->pos);
+    put(&$g, "}");
+    drop_val(&$g, $whole);
+    return Result::Ok($r);
+}
+function gen_index(Gen &$g, Expr $e, Expr $obj, Expr $index): Result<Val, Error> {
+    $line = $g->line($e->pos);
+    $r = row_of(&$g, $obj);
+    if ($r != null) {
+        $v = try expr_as(&$g, $index, Ty::Int);
+        $i = tmp(&$g, Ty::Int, $v->c);
+        check_index(&$g, $index, $i, $r->row->len, $g->is_fast && $g->fast->var != $r->row->index, $line);
+        return plain("{$r->row->d}[$i]", $r->ty);
+    }
+    spread(&$g, $obj);
+    $o = try gen_expr(&$g, $obj, null);
+    match ($o->ty) {
+        Arr($t) => {
+            $v = try expr_as(&$g, $index, Ty::Int);
+            $i = tmp(&$g, Ty::Int, $v->c);
+            $s = $g->steady_of($obj);
+            if ($s != null) {
+                check_index(&$g, $index, $i, $s->len, $s->cap == null, $line);
+                return plain("{$s->d}[$i]", $t);
+            }
+            put(&$g, "if (unlikely((uint64_t)$i >= (uint64_t)$o->c->len)) rt_panic_index(p, $line, $i, $o->c->len);");
+            return Result::Ok(part_of(&$g, $o, "$o->c->d[$i]", $t));
+        }
+        Map($k, $t) => {
+            $key = try expr_as(&$g, $index, $k);
+            $slot = tmp(&$g, Ty::Int, mangle($o->ty) . "_find($o->c, $key->c)");
+            drop_val(&$g, $key);
+            put(&$g, "if (unlikely($slot < 0)) PANIC(p, $line, \"this key is not in the array\");");
+            return Result::Ok(part_of(&$g, $o, "$o->c->e[$slot].v", $t));
+        }
+        Str => {
+            $by = offset($g, $index);
+            $i = try expr_as(&$g, $index, Ty::Int);
+            $get = "rt_char_at($o->c, $i->c)";
+            $n = var_of($obj);
+            $quick = false;
+            if ($by != null && $n != null) {
+                if (!isset($g->fast->changed[$n])) {
+                    $g->fast->limits[] = new Limit("$o->c->len", $by);
+                    $get = alt($get, $i->c);
+                    $quick = true;
+                }
+            }
+            $at = tmp(&$g, Ty::Int, $get);
+            $code = "if (unlikely((uint64_t)$at >= (uint64_t)$o->c->len)) rt_panic_char(p, $line);";
+            put(&$g, $quick ? alt($code, "") : $code);
+            $byte = tmp(&$g, Ty::Num(8, false), "(unsigned char)$o->c->d[$at]");
+            $c = tmp(&$g, Ty::Str, "rt_char($byte)");
+            $g->chars[$c] = $byte;
+            drop_val(&$g, $o);
+            return plain($c, Ty::Str);
+        }
+        default => return fail($e->pos, "expected an array, found " . show($o->ty)),
+    }
+}
+struct NewField { string $name; string $c; Ty $ty; }
+function gen_with(Gen &$g, Expr $e, Expr $obj, array<Given> $fields): Result<Val, Error> {
+    $o = try gen_expr(&$g, $obj, null);
+    $ty = $o->ty;
+    try unsealed($g, $ty, $e->pos);
+    if (!$g->is_struct($ty)) { return fail($e->pos, "`with` needs a struct, found " . show($ty)); }
+    array<NewField> $vals = [];
+    foreach ($fields as $f) {
+        $n = $f->name ?? "";
+        $t = try field_ty($g, $ty, $n, $f->value->pos);
+        if (array_any($vals, fn($x) => $x->name == $n)) { return fail($f->value->pos, "`$n` is given twice"); }
+        $v = try expr_as(&$g, $f->value, $t);
+        $c = own_val(&$g, $v);
+        $c = tmp(&$g, $t, $c);
+        $vals[] = new NewField($n, $c, $t);
+    }
+    $c = own_val(&$g, $o);
+    $r = val(&$g, $ty, $c);
+    if ($g->heap($ty)) { unshare(&$g, mangle($ty), $r->c); }
+    $dot = $g->dot($ty);
+    foreach ($vals as $x) {
+        if ($g->heap($x->ty)) { put(&$g, "rel_" . mangle($x->ty) . "(p, $r->c->f_$x->name);"); }
+        put(&$g, "$r->c{$dot}f_$x->name = $x->c;");
+    }
+    return Result::Ok($r);
+}
+
+// ---- Text ----
+
+// The value as a string, for `echo` and inside strings. `$part` if it only becomes a part of another string, or is shown.
+function text_part(Gen &$g, Val $v, int $pos, bool $part): Result<Val, Error> {
+    match ($v->ty) {
+        Str => return Result::Ok($v),
+        Num($bits, $sign) => {
+            if ($bits < 64) {
+                $v = try loose(&$g, $v, $pos);
+                return text_part(&$g, $v, $pos, $part);
+            }
+        }
+        Int => {
+            if ($part) {
+                // Only used right here, so it needs no memory of the process.
+                $t = "t" . new_id(&$g);
+                put(&$g, "struct digits $t;\nstr_digits(&$t, $v->c);");
+                return plain("((Str *)&$t)", Ty::Str);
+            }
+        }
+        Bool => return plain("($v->c ? (Str *)&str_true : (Str *)&str_false)", Ty::Str),
+        Float => {}
+        F32 => {}
+        Ty::Pid($t) => {}
+        Opt($t) => return fail($pos, "this can be null (" . show($v->ty) . "): give a default with `??`"),
+        default => return fail($pos, show($v->ty) . " cannot be turned into a string"),
+    }
+    return Result::Ok(val(&$g, Ty::Str, "str_" . mangle($v->ty) . "(p, $v->c)"));
+}
+function drop_all(Gen &$g, array<Val> $all) { foreach ($all as $v) { drop_val(&$g, $v); } }
+function concat(Gen &$g, array<Val> $parts): Val {
+    $r = val(&$g, Ty::Str, "rt_concat(p, " . count($parts) . ", (Str *[]){ " . codes($parts) . " })");
+    drop_all(&$g, $parts);
+    return $r;
+}
+
+// ---- Numbers ----
+
+function arith(Gen &$g, string $op, Val $a, Val $b, int $line, int $pos): Result<Val, Error> {
+    $found = show($a->ty) . " and " . show($b->ty);
+    if (!is_number($a->ty) || !is_number($b->ty)) {
+        return fail($pos, "`$op` needs numbers, found $found" . ($op == "+" && ($a->ty == Ty::Str || $b->ty == Ty::Str) ? " (strings are joined with `.`)" : ""));
+    }
+    $ints = is_whole($a->ty) && is_whole($b->ty);
+    if (strlen($op) == 2 && ord($op, 1) == 37) {
+        if (!$ints) { return fail($pos, "`$op` needs whole numbers, found $found"); }
+        if ($a->ty == U64 && $b->ty == Ty::Int) { $b = try fit(&$g, $b, U64, $pos); }
+        elseif ($a->ty == Ty::Int && $b->ty == U64) { $a = try fit(&$g, $a, U64, $pos); }
+        $ty = larger($a, $b);
+        if ($ty == null) { return fail($pos, "`$op` cannot tell where to wrap: these are $found. Make them the same type first, for example with `wrap_u32()`"); }
+        return Result::Ok(val(&$g, $ty, "(" . $g->c_type($ty) . ")((uint64_t)$a->c " . substr($op, 0, 1) . " (uint64_t)$b->c)"));
+    }
+    if ($op == "<<" || $op == ">>") {
+        if (!$ints) { return fail($pos, "`$op` needs ints"); }
+        $b = try fit(&$g, $b, Ty::Int, $pos);
+        // What goes out on the left is still there in a small number, but not in one of 64 bits.
+        $ty = $op == ">>" ? $a->ty : wide($a->ty);
+        $f = $op == "<<" ? ($ty == U64 ? "ushl" : "shl") : ($ty == U64 ? "ushr" : "shr");
+        return Result::Ok(val(&$g, $ty, "rt_$f(p, $line, $a->c, $b->c)"));
+    }
+    if ($op == "&" || $op == "|" || $op == "^") {
+        if (!$ints) { return fail($pos, "`$op` needs ints"); }
+        // These give nothing that is larger than both, so a small type can stay as it is.
+        $ty = larger($a, $b) ?? ($a->ty == U64 || $b->ty == U64 ? U64 : Ty::Int);
+        $a = try fit(&$g, $a, $ty, $pos);
+        $b = try fit(&$g, $b, $ty, $pos);
+        return Result::Ok(val(&$g, $ty, "$a->c $op $b->c"));
+    }
+    if ($ints && $op != "/") {
+        $big = $a->ty == U64 || $b->ty == U64;
+        $ty = $big ? U64 : Ty::Int;
+        $a = try fit(&$g, $a, $ty, $pos);
+        $b = try fit(&$g, $b, $ty, $pos);
+        $code = "rt_" . ($big ? "u" : "") . match ($op) { "+" => "add", "-" => "sub", "*" => "mul", default => "mod" } . "(p, $line, $a->c, $b->c)";
+        // It is below 2^62 there.
+        if (!$big && ($op == "+" || $op == "-") && $g->is_fast && $g->fast->var == $a->c) {
+            $n = literal_of($b);
+            if ($n != null) { if ($n->n < 1 << 30 && $n->n > -(1 << 30)) { $code = alt($code, "$a->c $op $b->c"); } }
+        }
+        return Result::Ok(val(&$g, $ty, $code));
+    }
+    if ($op == "%") { return fail($pos, "`%` needs ints"); }
+    if ($op == "/") { return Result::Ok(val(&$g, Ty::Float, "rt_fdiv(p, $line, (double)$a->c, (double)$b->c)")); }
+    return Result::Ok(val(&$g, Ty::Float, "(double)$a->c $op (double)$b->c"));
+}
+// Compares two numbers of different types by their value.
+function compared(Val $x, string $op, Val $y): string {
+    if ($x->ty == $y->ty) { return "$x->c $op $y->c"; }
+    $t = !is_whole($x->ty) || !is_whole($y->ty) ? "double" : ($x->ty == U64 || $y->ty == U64 ? "__int128" : "int64_t");
+    return "($t)$x->c $op ($t)$y->c";
+}
+// The number of a text of one byte that is written in the program.
+function byte_of(Expr $e): ?int {
+    match ($e->kind) {
+        Str($p) => {
+            if (count($p) != 1) { return null; }
+            return match ($p[0]) { Lit($s) => strlen($s) == 1 ? ord($s, 0) : null, default => null };
+        }
+        default => return null,
+    }
+}
+// Whether this is a text of one byte, which can be compared as a number.
+function is_char(Gen $g, Expr $e): bool {
+    match ($e->kind) {
+        Str($p) => return byte_of($e) != null,
+        Var($n) => { $l = $g->local($n); if ($l == null) { return false; } return isset($g->chars[$l->c]); }
+        Index($s, $i) => {
+            $n = var_of($s);
+            if ($n == null) { return false; }
+            $l = $g->local($n);
+            if ($l == null) { return false; }
+            return $l->ty == Ty::Str;
+        }
+        default => return false,
+    }
+}
+function char_of(Gen &$g, Expr $e): Result<string, Error> {
+    $b = byte_of($e);
+    if ($b != null) { return Result::Ok("$b"); }
+    $v = try gen_expr(&$g, $e, null);
+    return Result::Ok($g->chars[$v->c]);
+}
+function is_null(Expr $e): bool { return $e->kind == Ex::Null; }
+function gen_binary(Gen &$g, string $op, Expr $a, Expr $b, int $pos, ?Ty $want): Result<Val, Error> {
+    $line = $g->line($pos);
+    $equal = $op == "==" || $op == "!=";
+    $order = $op == "<" || $op == "<=" || $op == ">" || $op == ">=";
+    if ($equal || $order) {
+        if (is_char($g, $a) && is_char($g, $b)) {
+            $x = try char_of(&$g, $a);
+            $y = try char_of(&$g, $b);
+            return plain("($x $op $y)", Ty::Bool);
+        }
+    }
+    if ($op == "&&" || $op == "||") {
+        $v = try expr_as(&$g, $a, Ty::Bool);
+        $r = tmp(&$g, Ty::Bool, $v->c);
+        $known = $g->known;
+        learn(&$g, $a, $op == "&&");
+        put(&$g, "if (" . ($op == "&&" ? "" : "!") . "$r) {");
+        $items = $g->items;
+        $v = try expr_as(&$g, $b, Ty::Bool);
+        apart_out(&$g, $items);
+        put(&$g, "$r = $v->c;\n}");
+        $g->known = $known;
+        return plain($r, Ty::Bool);
+    }
+    if ($op == ".") {
+        // `a . b . c` is joined in one go.
+        array<Expr> $all = [];
+        joined_parts($a, &$all);
+        $all[] = $b;
+        array<Val> $parts = [];
+        foreach ($all as $e) {
+            $v = try gen_expr(&$g, $e, null);
+            $t = try text_part(&$g, $v, $e->pos, true);
+            $parts[] = $t;
+        }
+        return Result::Ok(concat(&$g, $parts));
+    }
+    if ($op == "??") { return gen_default(&$g, $a, $b, $pos, $want); }
+    if ($equal) {
+        $not = $op == "!=" ? "!" : "";
+        if (is_null($a) || is_null($b)) {
+            // Look at the variable itself, even where it is known not to be null.
+            $v = try raw_expr(&$g, is_null($a) ? $b : $a);
+            if (!is_opt($v->ty)) { return fail($pos, show($v->ty) . " is never null"); }
+            $r = tmp(&$g, Ty::Bool, $g->heap($v->ty) ? "$not($v->c == NULL)" : "$not!$v->c.has");
+            drop_val(&$g, $v);
+            return plain($r, Ty::Bool);
+        }
+        $x = try gen_expr(&$g, $a, null);
+        $hint = match ($b->kind) { List($i) => true, Map($i) => true, default => false };
+        $y = try gen_expr(&$g, $b, $hint ? $x->ty : null);
+        $c = try equal(&$g, $x, $y, $pos);
+        $r = tmp(&$g, Ty::Bool, "$not($c)");
+        drop_val(&$g, $x);
+        drop_val(&$g, $y);
+        return plain($r, Ty::Bool);
+    }
+    if ($order) {
+        $x = try gen_expr(&$g, $a, null);
+        $y = try gen_expr(&$g, $b, null);
+        $c = "";
+        if (is_number($x->ty) && is_number($y->ty)) { $c = compared($x, $op, $y); }
+        elseif ($x->ty == Ty::Str && $y->ty == Ty::Str) { $c = "rt_str_cmp($x->c, $y->c) $op 0"; }
+        else { return fail($pos, "`$op` cannot compare " . show($x->ty) . " with " . show($y->ty)); }
+        $r = tmp(&$g, Ty::Bool, $c);
+        drop_val(&$g, $x);
+        drop_val(&$g, $y);
+        return plain($r, Ty::Bool);
+    }
+    if (strlen($op) == 2 && ord($op, 1) == 37) {
+        // Wraps where the result is put, whose lowest bits are the same as those of a larger one.
+        $t = wanted($want);
+        $hint = is_whole($t);
+        $x = try gen_expr(&$g, $a, $hint ? $t : null);
+        $y = try gen_expr(&$g, $b, $hint ? $t : null);
+        if ($hint && is_whole($x->ty) && is_whole($y->ty)) {
+            return Result::Ok(val(&$g, $t, "(" . $g->c_type($t) . ")((uint64_t)$x->c " . substr($op, 0, 1) . " (uint64_t)$y->c)"));
+        }
+        return arith(&$g, $op, $x, $y, $line, $pos);
+    }
+    $x = try gen_expr(&$g, $a, null);
+    $y = try gen_expr(&$g, $b, null);
+    return arith(&$g, $op, $x, $y, $line, $pos);
+}
+function joined_parts(Expr $e, array<Expr> &$out) {
+    match ($e->kind) {
+        Bin($op, $a, $b) => { if ($op == ".") { joined_parts($a, &$out); $out[] = $b; return; } }
+        default => {}
+    }
+    $out[] = $e;
+}
+function has_fn(Gen $g, Ty $t, array<Ty> &$seen): bool {
+    match ($t) {
+        Fn($p, $r) => return true,
+        Arr($t) => return has_fn($g, $t, &$seen),
+        Opt($t) => return has_fn($g, $t, &$seen),
+        Map($k, $t) => return has_fn($g, $t, &$seen),
+        Named($n, $a) => {
+            if (in_array($t, $seen)) { return false; }
+            $seen[] = $t;
+            $s = $g->struct_of($t);
+            if ($s != null) {
+                foreach ($s->fields as $f) { if (has_fn($g, $f->ty, &$seen)) { return true; } }
+                return false;
+            }
+            $e = $g->enum_of($t);
+            if ($e == null) { return true; } // an interface could be anything
+            foreach ($e->cases as $c) { foreach ($c->fields as $f) { if (has_fn($g, $f->ty, &$seen)) { return true; } } }
+            return false;
+        }
+        default => return false,
+    }
+}
+function is_pid(Ty $t): bool { return match ($t) { Ty::Pid($x) => true, default => false }; }
+function equal(Gen &$g, Val $x, Val $y, int $pos): Result<string, Error> {
+    if (is_opt($x->ty) && $y->ty == Ty::Null) { return Result::Ok("!" . $g->present(inner($x->ty), $x->c)); }
+    if (is_number($x->ty) && is_number($y->ty)) { return Result::Ok(compared($x, "==", $y)); }
+    if (is_opt($x->ty) && is_number(inner($x->ty)) && is_number($y->ty)) {
+        return Result::Ok("$x->c.has && " . compared(new Val("$x->c.v", inner($x->ty), false), "==", $y));
+    }
+    if (is_opt($y->ty) && is_number(inner($y->ty)) && is_number($x->ty)) { return equal(&$g, $y, $x, $pos); }
+    if (is_pid($x->ty) && is_pid($y->ty)) { return Result::Ok("$x->c == $y->c"); }
+    if ($x->ty == $y->ty) {
+        array<Ty> $seen = [];
+        if (has_fn($g, $x->ty, &$seen)) { return fail($pos, show($x->ty) . " holds functions or interfaces, which cannot be compared"); }
+        return Result::Ok("eq_" . mangle($x->ty) . "(p, $x->c, $y->c)");
+    }
+    if (is_opt($x->ty) && inner($x->ty) == $y->ty) {
+        $z = try fit(&$g, $y, $x->ty, $pos);
+        return equal(&$g, $x, $z, $pos);
+    }
+    if (is_opt($y->ty) && inner($y->ty) == $x->ty) { return equal(&$g, $y, $x, $pos); }
+    return fail($pos, show($x->ty) . " and " . show($y->ty) . " are never equal");
+}
+
+// ---- Items that may not be there ----
+
+// What was found: an item with the condition that it is there, or a value if that is "". `$hold` has to be dropped after.
+struct Look { array<Val> $hold; Ty $ty; string $cond; string $c; }
+// `a ?? b`. A key that is missing counts as null.
+function gen_default(Gen &$g, Expr $a, Expr $b, int $pos, ?Ty $want): Result<Val, Error> {
+    $has = "t" . new_id(&$g);
+    put(&$g, "bool $has = false;");
+    // The parts are written apart, since the type of the result depends on both.
+    $l = try lookup(&$g, $a, $pos);
+    $c = $l->c;
+    $there = "";
+    if (is_opt($l->ty)) {
+        $there = $g->present(inner($l->ty), $c);
+        if (!$g->heap($l->ty)) { $c = "$c.v"; }
+    } elseif ($l->cond == "") {
+        return fail($pos, show($l->ty) . " is never null, so `??` does nothing");
+    }
+    $inner = inner($l->ty);
+    put(&$g, $l->cond == "" ? "$has = $there;" : ($there == "" ? "$has = $l->cond;" : "$has = $l->cond;\nif ($has) $has = $there;"));
+    $items = aside_in(&$g);
+    $v = try gen_expr(&$g, $b, $want ?? $inner);
+    $code = aside_out(&$g, $items);
+    $r = dest(&$g, join($inner, $v->ty, null));
+    put(&$g, "if ($has) {");
+    try store(&$g, $r, new Val($c, $inner, false), $pos);
+    put(&$g, "} else {\n$code");
+    try store(&$g, $r, $v, $b->pos);
+    put(&$g, "}");
+    drop_all(&$g, $l->hold);
+    return Result::Ok($r);
+}
+// Looks for an item without crashing when it is not there.
+function lookup(Gen &$g, Expr $e, int $pos): Result<Look, Error> {
+    match ($e->kind) {
+        Index($obj, $i) => {
+            spread(&$g, $obj);
+            $o = try gen_expr(&$g, $obj, null);
+            match ($o->ty) {
+                Arr($t) => {
+                    $v = try expr_as(&$g, $i, Ty::Int);
+                    $at = tmp(&$g, Ty::Int, $v->c);
+                    return Result::Ok(new Look([$o], $t, "(uint64_t)$at < (uint64_t)$o->c->len", "$o->c->d[$at]"));
+                }
+                Map($k, $t) => {
+                    $key = try expr_as(&$g, $i, $k);
+                    $slot = tmp(&$g, Ty::Int, mangle($o->ty) . "_find($o->c, $key->c)");
+                    return Result::Ok(new Look([$o, $key], $t, "$slot >= 0", "$o->c->e[$slot].v"));
+                }
+                Str => {
+                    $v = try expr_as(&$g, $i, Ty::Int);
+                    $at = tmp(&$g, Ty::Int, "rt_char_at($o->c, $v->c)");
+                    return Result::Ok(new Look([$o], Ty::Str, "(uint64_t)$at < (uint64_t)$o->c->len", "rt_char($o->c->d[$at])"));
+                }
+                default => return fail($pos, "expected an array, found " . show($o->ty)),
+            }
+        }
+        default => {
+            $v = try raw_expr(&$g, $e);
+            return Result::Ok(new Look([$v], $v->ty, "", $v->c));
+        }
+    }
+}

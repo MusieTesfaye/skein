@@ -1,0 +1,11 @@
+// Static methods, methods of enums, and taking a private struct apart, in a package.
+import "units/units.skein";
+use Units\{Point, Unit as U};
+function total<T: Units\Area>(array<T> $l): int { $n = 0; foreach ($l as $x) { $n += $x->area(); } return $n; }
+struct Low<T: Units\Area> { T $v; static function of(T $v): self { return new self($v); } function twice(): int { return $this->v->area() * 2; } }
+function main() {
+  echo Point::at(y: 2, x: 1)->sum(), Units\Point::start()->sum(), " ", total(U::all()), " ", Low::of(U::Cm)->twice(), " ", implode(",", array_map(fn($u) => "{$u->area()}", U::all())), "\n";
+  $f = Point::at(...); echo $f(4, 5)->sum(), "\n";
+}
+// out: 30 2 2 1,1
+// out: 9

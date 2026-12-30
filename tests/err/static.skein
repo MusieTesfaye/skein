@@ -1,0 +1,9 @@
+import "units/units.skein";
+struct P { int $x; ?P $n; static function make(): self { return new self(1, null); } function go(int $a, int $b = 2): int { return $a; } }
+struct Z { int $a; static function f(): int { return $this->a; } } // error: there is no `$this` here
+function a() { P::go(1); } // error: `go()` is not static: it needs a value of the type `P`
+function b(P $p) { $p->make(); } // error: `make()` is static, so it belongs to the type: write `P::make()`
+function c() { P::nope(); } // error: there is no function `P::nope()`
+function d() { Units\Point::zero(); } // error: `Units\Point::zero()` is private to `Units`
+function e(Units\Point $p) { [$a, $b] = $p; } // error: `x` of `Units\Point` is private to `Units`
+function main() {}

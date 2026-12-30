@@ -1,0 +1,21 @@
+// Taking values apart in loops, in functions as values, and with places as targets.
+struct N { int $v; ?N $next; array<int> $l; function add(int $x): int { return $this->v + $x; } }
+function pairs(): array<array<string>> { return [["a", "b"], ["c", "d"]]; }
+function boom() { [$a, $b] = [str_repeat("x", 5), "y" . chr(200)]; [$c, [$d]] = [$a, [$b, $a]]; }
+function main() {
+  $fs = array_map(fn($p): string { [$a, $b] = $p; return $b . $a; }, pairs());
+  echo implode(" ", $fs), "\n";
+  $grid = [[1, 2], [3, 4]];
+  for ($i = 0; $i < 2; $i++) { [$grid[$i][0], $grid[$i][1]] = [$grid[$i][1], $grid[$i][0]]; }
+  echo $grid[0][0], $grid[1][0], "\n";
+  $s = "x"; $t = ""; for ($i = 0; $i < 3; $i++) { [$s, $t] = ["$s$i", $s]; } echo $s, $t, "\n";
+  [$u, $v] = [1, "z"]; if ($u == 1) { [$u, $v] = [$u + 1, $v . "!"]; } echo $u, $v, "\n";
+  $x = "hey"; $c = $x[0]; $x = "bye"; echo $c, $x[0], ord($x[1], 0), "\n";
+  $e = ["k" => "v"]; echo $e["k"][0], $e["q"] ?? "none"[0], "\n";
+}
+// out: ba dc
+// out: 24
+// out: x012x01
+// out: 2z!
+// out: hb121
+// out: vn

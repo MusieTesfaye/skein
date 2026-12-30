@@ -1,0 +1,6 @@
+extern "c" { type T free free; }
+struct W { T $t; }
+function w(W $w) {}
+function g(W $w) { spawn w($w); } // error: a `T` is a pointer from C and belongs to one process
+function n() { new T(); } // error: a `T` cannot be made or changed here
+function main() {}

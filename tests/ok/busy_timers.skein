@@ -1,0 +1,11 @@
+// Sleepers wake up on time even when every core has a process that never waits.
+enum M { case Up; }
+function spin() { while (true) {} }
+function nap(Pid<M> $to) { sleep_ms(20); send($to, M::Up); }
+function main() receives M {
+    for ($i = 0; $i < 40; $i++) { spawn spin(); }
+    sleep_ms(30);
+    spawn nap(self());
+    receive { Up => { echo "up\n"; } after 8000 => { echo "late\n"; } }
+}
+// out: up

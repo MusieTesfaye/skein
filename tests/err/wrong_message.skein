@@ -1,0 +1,1 @@
+enum M { case A; } function p() receives M { receive { A => {} } } function main() { send(spawn p(), 5); } // error: expected M, found int

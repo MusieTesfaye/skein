@@ -1,0 +1,10 @@
+function late(Pid<int> $to) { sleep_ms(60); send($to, 7); }
+function main() receives int {
+    spawn late(self());
+    sleep_ms(5);
+    receive { $n => echo "got $n\n" } // out: got 7
+    $start = time_ms();
+    receive { $n => echo "none expected\n", after 30 => echo "late\n" } // out: late
+    $took = time_ms() - $start;
+    echo $took >= 29 && $took < 500, "\n"; // out: true
+}

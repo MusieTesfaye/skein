@@ -1,0 +1,2 @@
+extern "c" { function f(int $x); } // error: write the size that it has in C: `i32` for `int`
+function main() {}

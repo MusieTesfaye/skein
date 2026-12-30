@@ -1,0 +1,1 @@
+function main() { u64 $x = 18446744073709551615; int $y = $x; } // crash: 18446744073709551615 does not fit in int

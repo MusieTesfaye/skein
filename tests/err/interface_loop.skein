@@ -1,0 +1,3 @@
+interface G extends H {} // error: extends itself
+interface H extends G {}
+function main() {}

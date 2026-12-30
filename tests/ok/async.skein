@@ -1,0 +1,36 @@
+// async starts a function in a process of its own, and await takes its result.
+struct Page { string $url; int $size; }
+function slow(int $x, int $ms): int { sleep_ms($ms); return $x * 10; }
+function load(string $url): Page { return new Page($url, strlen($url)); }
+function half(int $x): int { return intdiv(10, $x); }
+function forever(): int { sleep_ms(100000); return 1; }
+function waits() { echo await async half(0), "\n"; }
+function owner(Pid<string> $to) { $f = async watched($to); sleep_ms(20); echo $f->done() ? "early\n" : "ends\n"; }
+function watched(Pid<string> $to): int { sleep_ms(80); send($to, "wrong"); return 1; }
+function twice(Future<int> $f, Pid<string> $to) { send($to, "got " . await $f); }
+function main() receives string {
+    $start = time_ms(); $a = async slow(1, 200); $b = async slow(2, 200); echo await $a + await $b, time_ms() - $start < 350 ? " at once" : " one by one", "\n";
+    $p = await async load("abc"); echo $p->url, " ", $p->size, "\n";
+    $many = array_map(fn($i) => async slow($i, $i % 3), range(1, 100)); echo array_sum(await_all($many)), "\n";
+    $by = 7; $both = async(fn() => ["n" => $by, "m" => $by * 2]); echo (await $both)["m"], "\n";
+    $f = async slow(4, 100); echo $f->wait(5) ?? -1, " ", $f->done() ? "done" : "runs", " ", $f->wait(5000) ?? -1, "\n";
+    $f = async forever(); $f->cancel(); $f->cancel(); echo "cancelled\n";
+    $q = spawn waits(); monitor($q, "crashed"); receive { $m => { echo $m, "\n"; } }
+    $q = spawn owner(self()); monitor($q, "owner ended"); receive { $m => { echo $m, "\n"; } } receive { $m => { echo $m, "\n"; } after 200 => { echo "quiet\n"; } }
+    $q = spawn twice(async slow(1, 1), self()); monitor($q, "not its own"); receive { $m => { echo $m, "\n"; } }
+    $sum = 0; for ($i = 0; $i < 3000; $i++) { $sum += await async slow($i, 0); } echo $sum, "\n";
+    $await = async slow(5, 0); await $await; echo await(async(fn() => "end")), "\n";
+}
+// out: 30 at once
+// out: abc 3
+// out: 50500
+// out: 14
+// out: -1 runs 40
+// out: cancelled
+// out: crashed
+// out: ends
+// out: owner ended
+// out: quiet
+// out: not its own
+// out: 44985000
+// out: end

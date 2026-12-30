@@ -1,0 +1,15 @@
+// `?->` in functions as values, with arrays of nullable values, and calling a field that holds a function.
+struct N { int $v; ?N $next; array<int> $l; fn(int): int $f; function add(int $x): int { return $this->v + $x; } }
+function run_all(array<fn(): int> $all): int { $n = 0; foreach ($all as $f) { $n += $f(); } return $n; }
+function find(array<?N> $all, int $i): ?int { return $all[$i]?->next?->l[1]; }
+function main() {
+  ?N $a = new N(1, new N(2, null, [4, 5], fn(int $x) => $x * 3), [7], fn(int $x) => $x);
+  $none = $a?->next?->next;
+  $k = 10;
+  echo run_all([fn() => $none?->add($k) ?? 0, fn() => $none?->add($k) ?? 100]), "\n";
+  echo find([$a, null], 0) ?? -1, find([$a, null], 1) ?? -1, " ", $a?->next?->f(5) ?? 0, "\n";
+  array<string, ?N> $m = ["x" => $a]; echo $m["x"]?->v ?? 0, "\n";
+}
+// out: 100
+// out: 5-1 15
+// out: 1

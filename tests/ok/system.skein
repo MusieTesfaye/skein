@@ -1,0 +1,44 @@
+// Parts of files, other programs, the error output and signals.
+function sleeper(Programs $p) { $p->run("sleep", ["30"]); }
+function busy(int $n) { $x = 0; for ($i = 0; $i < $n; $i++) { $x = ($x * 7 + $i) % 1000003; } }
+function waiter(System $s, Pid<string> $to) { while (true) { send($to, $s->wait_signal(["USR1", "HUP"])); } }
+function main(System $sys) receives string {
+    $sh = $sys->programs();
+    $dir = trim(unwrap($sh->run("mktemp", ["-d"]))->out);
+    $files = $sys->files()->within($dir);
+    $f = unwrap($files->edit("data"));
+    unwrap($f->write_at(0, "hello world")); unwrap($f->write_at(6, "there")); unwrap($f->write_at(20, "!"));
+    echo unwrap($f->size()), " ", unwrap($f->read_at(6, 5)), " ", strlen(unwrap($f->read_at(15, 100))), " [", unwrap($f->read_at(50, 5)), "]\n";
+    unwrap($f->resize(5)); unwrap($f->sync()); echo unwrap($files->read("data")), "\n";
+    $r = unwrap($files->open("data")); echo unwrap($r->read_at(1, 3)), " "; match ($r->write_at(0, "x")) { Ok($x) => { echo "written\n"; } Err($e) => { echo $e, "\n"; } }
+    $r->close(); match ($r->read_at(0, 1)) { Ok($x) => { echo "read\n"; } Err($e) => { echo $e, "\n"; } }
+    match ($files->open("../data")) { Ok($x) => { echo "out\n"; } Err($e) => { echo $e, "\n"; } }
+    match ($files->open("none")) { Ok($x) => { echo "out\n"; } Err($e) => { echo $e, "\n"; } }
+    match ($files->readonly()->edit("data")) { Ok($x) => { echo "out\n"; } Err($e) => { echo $e, "\n"; } }
+    $a = unwrap($sh->run("sh", ["-c", "cat; echo \"$1|$2|$3\" >&2; exit 3", "sh", "a b", "", "\$HOME;"], "in\nput")); echo $a->code, " ", $a->out, " ", $a->err;
+    $big = str_repeat("0123456789", 100000); $b = unwrap($sh->run("cat", [], $big)); echo strlen($b->out), $b->out == $big ? " same\n" : " other\n";
+    echo unwrap($sh->run("true", [], $big))->code, " ", unwrap($sh->run("sh", ["-c", "kill -9 \$\$"]))->code, "\n";
+    match ($sh->run("no-such-program")) { Ok($x) => { echo "ran\n"; } Err($e) => { echo $e, "\n"; } }
+    match ($sh->only(["ls"])->run("sh")) { Ok($x) => { echo "ran\n"; } Err($e) => { echo $e, "\n"; } }
+    $t = time_ms(); match ($sh->run("sleep", ["20"], timeout_ms: 50)) { Ok($x) => { echo "ran\n"; } Err($e) => { echo $e, time_ms() - $t < 5000 ? " soon\n" : " late\n"; } }
+    $p = spawn sleeper($sh); sleep_ms(50); kill($p);
+    $me = trim(unwrap($sh->run("sh", ["-c", "echo \$PPID"]))->out);
+    spawn waiter($sys, self()); sleep_ms(50); for ($i = 0; $i < 6; $i++) { spawn busy(20000000); }
+    unwrap($sh->run("kill", ["-USR1", $me])); receive { $s => { echo $s, " "; } } unwrap($sh->run("kill", ["-HUP", $me])); receive { $s => { echo $s, "\n"; } }
+    unwrap($sh->run("rm", ["-r", $dir])); error_log("to the error output"); error_write("");
+}
+// out: 21 there 6 []
+// out: hello
+// out: ell the file is closed, or only open for reading
+// out: the file is closed, or only open for reading
+// out: outside of what this permission allows
+// out: No such file or directory
+// out: this permission is only for reading
+// out: 3 in
+// out: put a b||$HOME;
+// out: 1000000 same
+// out: 0 137
+// out: No such file or directory
+// out: this permission is not for sh
+// out: it did not end in time soon
+// out: USR1 HUP

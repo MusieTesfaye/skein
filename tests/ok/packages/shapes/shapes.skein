@@ -1,0 +1,5 @@
+namespace Shapes;
+interface Shape { function area(): int; function twice(): int { return double($this->area()); } }
+private interface Hidden { function no(): int; }
+private function double(int $x): int { return $x * 2; }
+function sum<T: Shape>(array<T> $a): int { $n = 0; foreach ($a as $x) { $n += $x->twice(); } return $n; }

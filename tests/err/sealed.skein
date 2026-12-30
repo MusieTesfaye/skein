@@ -1,0 +1,1 @@
+function main() { $r = new Reply(pid: 1, id: 2); } // error: cannot be made or changed here

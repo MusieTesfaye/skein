@@ -1,0 +1,99 @@
+// `T &$x`: the function changes the variable that it is given.
+struct State { array<int> $items; string $out; int $n; ?int $last; }
+struct Dot { int $x; int $y; }
+enum Tree { case Leaf(int $v); case Node(Tree $a, Tree $b); }
+
+function add(int &$n, int $by) { $n += $by; }
+function next(State &$s): int { $s->n++; $s->last = $s->n; return $s->n; }
+function put(State &$s, string $text) { $s->out .= $text; $s->items[] = strlen($text); }
+function twice(State &$s) { put(&$s, "<"); put(&$s, "{$s->n}"); put(&$s, ">"); }
+function fill(array<string> &$list, int $n): int { for ($i = 0; $i < $n; $i++) { $list[] = "x$i"; } return count($list); }
+function clear(?string &$t): bool { $t = null; return true; }
+function set(?string &$t, string $to): bool { $t = $to; return true; }
+function move(Dot &$d) { $d->x += 10; }
+function push<T>(array<T> &$list, T $v): int { $list[] = $v; return count($list); }
+function take<T>(array<T> &$list): ?T { if (count($list) == 0) { return null; } $v = $list[0]; $list = array_slice($list, 1); return $v; }
+function sum(Tree $t, int &$total) { match ($t) { Leaf($v) => { $total += $v; } Node($a, $b) => { sum($a, &$total); sum($b, &$total); } } }
+function parse(string $s, int &$at): Result<int, string> { if ($at >= strlen($s)) { return Result::Err("end"); } $at++; return Result::Ok(ord($s, $at - 1)); }
+function both(string $s, int &$at): Result<int, string> { $a = try parse($s, &$at); $b = try parse($s, &$at); return Result::Ok($a * 1000 + $b); }
+function keep(State &$s, State $old): bool { $s->out = "new"; return $old->out == "new"; }
+function deep(array<int> &$list, int $n): int { if ($n == 0) { return 0; } $list[] = $n; return deep(&$list, $n - 1) + 1; }
+function has(State &$s, int $n): bool { if ($s->n >= $n) { return false; } $s->n++; return true; }
+
+struct Box { int $by; function into(int &$n): int { $n += $this->by; return $n; } static function make(int &$n): Box { $n = -1; return new Box($n); } }
+interface Adds { function into(int &$n): int; }
+struct Ten implements Adds { int $x; function into(int &$n): int { $n += 10 * $this->x; return $n; } }
+
+function main() {
+    $n = 1; add(&$n, 4); add(by: 1, n: &$n); echo $n, "\n";
+    $s = new State([], "", 0, null); $old = $s;
+    put(&$s, "ab"); twice(&$s); echo $s->out, " ", count($s->items), " ", $old->out, count($old->items), "\n";
+    echo next(&$s) * 100 + next(&$s) * 10 + $s->n, " ", $s->n . next(&$s) . $s->n, "\n";
+    array<string> $list = []; $before = $list; $k = fill(&$list, 1000); echo $k, " ", $list[999], " ", count($before), "\n";
+    $first = $list[0] . (take(&$list) ?? "") . $list[0]; echo $first, "\n";
+    echo implode(",", [$list[0], take(&$list) ?? "", $list[0], $list[1] . (take(&$list) ?? "")]), "\n";
+    ?string $t = "text"; if ($t != null && clear(&$t)) { echo $t ?? "none", "\n"; }
+    if ($t == null && set(&$t, "again")) { echo $t ?? "none", "\n"; }
+    $d = new Dot(1, 2); $e = $d; move(&$d); move(&$d); echo $d->x, " ", $e->x, "\n";
+    $words = ["a"]; echo push(&$words, "b") + push(&$words, "c"), implode("", $words), "\n";
+    $total = 0; sum(Tree::Node(Tree::Leaf(3), Tree::Node(Tree::Leaf(4), Tree::Leaf(5))), &$total); echo $total, "\n";
+    $at = 0; echo match (both("AB", &$at)) { Ok($v) => "$v", Err($m) => $m }, " $at ", match (both("ABC", &$at)) { Ok($v) => "$v", Err($m) => $m }, " $at\n";
+    echo keep(&$s, $s) ? "shared" : "apart", " {$s->out}\n";
+    array<int> $far = []; echo deep(&$far, 20000), " ", count($far), "\n";
+    $box = new Box(7); $m = 1; echo $box->into(&$m) + $box->into(&$m), " ", Box::make(&$m)->by, " $m\n";
+    Adds $any = new Ten(2); $any->into(&$m); echo $m, "\n";
+    $c = 0; $s->n = 0; while (has(&$s, 5)) { $c += $s->n; } echo $c, "\n";
+    $grid = [[1, 2], [3, 4]]; $i = 0; $sum = 0; while (step(&$i)) { for ($j = 0; $j < 2; $j++) { $sum += $grid[$i - 1][$j]; } } echo $sum, "\n";
+    $f = fn() => next(&$s); echo $f(), $f(), " ", $s->n, "\n";
+    $x = 5; echo $x + bump(&$x) + $x, "\n"; $a = [1, 2, 3]; $y = 0; $a[bump(&$y)] = bump(&$y); echo $a[1], " $y\n";
+    $big = $x > 3 ? bump(&$x) : 0; echo $big, "\n";
+    lent();
+}
+// What is only looked at stays as it is, while the variable that it came from changes.
+struct Tag { string $name; function rename(Holder &$h): string { $h = new Holder(new Tag("gone"), []); return $this->name; } }
+struct Holder { Tag $tag; array<Tag> $all; }
+enum Pick { case One(Tag $t); case Two(array<Tag> $all, string $s); case No; }
+struct Picks { Pick $pick; }
+function replace(Holder &$h, Tag $t): string { $h->tag = new Tag("new"); $h->all = []; return $t->name . $h->tag->name; }
+function look(Picks &$p, string $s): string { $p->pick = Pick::No; return $s; }
+function inner_change(Picks $p): string { match ($p->pick) { One($t) => match ($t->name) { "a1" => { $p = new Picks(Pick::No); return $t->name; } default => return "other" }, default => return "none" } }
+function lent() {
+    $h = new Holder(new Tag("t" . "0"), [new Tag("l1"), new Tag("l2")]);
+    echo replace(&$h, $h->tag), " ", $h->tag->name, count($h->all), "\n";
+    $h = new Holder(new Tag("a" . "1"), [new Tag("m" . "1")]);
+    echo replace(&$h, $h->all[0]), " ", $h->tag->rename(&$h), $h->tag->name, "\n";
+    $p = new Picks(Pick::Two([new Tag("x"), new Tag("y")], "s" . "1"));
+    match ($p->pick) { Two($all, $s) => { $p->pick = Pick::No; foreach ($all as $t) { $all = []; echo $t->name; } echo $s, look(&$p, $s), "\n"; } default => {} }
+    $list = [new Tag("p"), new Tag("q")];
+    foreach ($list as $i => $t) { $list[1] = new Tag("changed"); $list[] = $t; $t = new Tag("$t->name!"); echo $t->name; }
+    echo count($list), $list[1]->name, inner_change(new Picks(Pick::One(new Tag("a" . "1")))), "\n";
+}
+function unused(array<string, array<Dot>> &$only_here) { }
+function step(int &$i): bool { if ($i == 2) { return false; } $i++; return true; }
+function bump(int &$n): int { $n++; return $n; }
+// out: 6
+// out: ab<0> 4 0
+// out: 122 233
+// out: 1000 x999 0
+// out: x0x0x1
+// out: x1,x1,x2,x3x2
+// out: none
+// out: again
+// out: 21 1
+// out: 5abc
+// out: 12
+// out: 65066 2 end 3
+// out: apart new
+// out: 20000 20000
+// out: 23 -1 -1
+// out: 19
+// out: 15
+// out: 10
+// out: 66 5
+// out: 17
+// out: 2 2
+// out: 7
+// out: t0new new0
+// out: m1new newgone
+// out: xys1s1
+// out: p!q!4changeda1

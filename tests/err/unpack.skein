@@ -1,0 +1,11 @@
+struct R { int $lo; int $hi; }
+function a() { [$a, $b] = [1]; } // error: this gives 1 of the 2 values that are needed
+function b(R $r) { [$a] = $r; } // error: `R` has 2 fields (int $lo, int $hi), not 1: use `_` for what you do not need
+function c(R $r) { ["lo" => $a] = $r; } // error: the fields of a struct are taken in their order, without keys
+function d() { [$a, $b] = ["x" => 1]; } // error: this array has keys, so write them here as well
+function e() { [$a] = 5; } // error: only arrays and structs can be taken apart like this, not int
+function f() { [$a, 5] = [1, 2]; } // error: this cannot be assigned to
+function g() { [$a] = [null]; } // error: write the type: `?int $x = null`
+function h() { int $a = 1; [$a] = ["x"]; } // error: expected int, found string
+function i(?R $r) { [$a, $b] = $r; } // error: this can be null (?R): check it with `!= null` first
+function main() {}

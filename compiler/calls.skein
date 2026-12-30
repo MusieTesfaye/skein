@@ -1,0 +1,796 @@
+// Calls, and functions as values, in C.
+import "types.skein";
+import "declare.skein";
+import "stmts.skein";
+import "builtins.skein";
+
+// ---- Arguments ----
+
+struct Ordered { array<Expr> $args; array<int> $order; }
+function wrong_count(string $name, array<Param> $params, int $given, int $pos): Result<Ordered, Error> {
+    return fail($pos, "`$name` takes " . count($params) . " (" . names_of($params) . "), not $given");
+}
+// The arguments as they are written, so that they are worked out in that order, with the defaults of those that are not
+// there after them. Also says which parameter each of them is for.
+function in_order(string $name, array<Param> $params, array<Expr> $defaults, array<Expr> $args, int $pos): Result<Ordered, Error> {
+    $named = array_any($args, fn($a) => match ($a->kind) { Named($n, $v) => true, default => false });
+    $first = count($params) - count($defaults);
+    if (!$named && (count($args) > count($params) || count($args) < $first)) { return wrong_count($name, $params, count($args), $pos); }
+    $out = new Ordered([], []);
+    $after = false;
+    foreach ($args as $i => $a) {
+        $at = $i;
+        $value = $a;
+        match ($a->kind) {
+            Named($n, $v) => {
+                $at = -1;
+                foreach ($params as $k => $p) { if ($p->name == $n) { $at = $k; break; } }
+                if ($at < 0) { return fail($a->pos, "`$name` has no parameter `$n`: it takes " . (count($params) == 0 ? "nothing" : names_of($params))); }
+                $value = $v;
+                $after = true;
+            }
+            default => {
+                if ($after) { return fail($a->pos, "arguments without a name come before those with one"); }
+                if ($i >= count($params)) { return wrong_count($name, $params, count($args), $pos); }
+            }
+        }
+        if (in_array($at, $out->order)) { return fail($a->pos, "`{$params[$at]->name}` is given twice"); }
+        $out->order[] = $at;
+        $out->args[] = $value;
+    }
+    foreach ($params as $i => $p) {
+        if (in_array($i, $out->order)) { continue; }
+        if ($i < $first) { return fail($pos, "`$p->name` of `$name` is missing"); }
+        $out->order[] = $i;
+        $out->args[] = $defaults[$i - $first];
+    }
+    return Result::Ok($out);
+}
+// Finds the type parameters in `$open` that make it the same as `$t`.
+function unify(Ty $open, Ty $t, array<string> $names, array<string, Ty> &$m) {
+    if ($t == Ty::Null || $t == Ty::Never) { return; }
+    match ($open) {
+        Named($n, $a) => {
+            if (match ($t) { Ref($x) => true, default => false }) { return; }
+            if ($n == "__Wide") { unify($a[0], $t, $names, &$m); return; }
+            if (count($a) == 0 && in_array($n, $names)) {
+                if ($t != Ty::Void && !isset($m[$n]) && !mentions($t, $names)) { $m[$n] = $t; }
+                return;
+            }
+            match ($t) { Named($k, $b) => { if ($n == $k) { unify_all($a, $b, $names, &$m); } } default => {} }
+        }
+        Arr($a) => { match ($t) { Arr($b) => { unify($a, $b, $names, &$m); } default => {} } }
+        Opt($a) => { unify($a, inner($t), $names, &$m); }
+        Ty::Pid($a) => { match ($t) { Ty::Pid($b) => { unify($a, $b, $names, &$m); } default => {} } }
+        Ref($a) => { match ($t) { Ref($b) => { unify($a, $b, $names, &$m); } default => {} } }
+        Map($a, $b) => { match ($t) { Map($c, $d) => { unify($a, $c, $names, &$m); unify($b, $d, $names, &$m); } default => {} } }
+        Fn($a, $r) => { match ($t) { Fn($b, $s) => { unify_all($a, $b, $names, &$m); unify($r, $s, $names, &$m); } default => {} } }
+        default => {}
+    }
+}
+function unify_all(array<Ty> $a, array<Ty> $b, array<string> $names, array<string, Ty> &$m) {
+    foreach ($a as $i => $t) { if ($i < count($b)) { unify($t, $b[$i], $names, &$m); } }
+}
+// The type that both branches fit.
+function join(Ty $a, Ty $b, ?Ty $want): Ty {
+    if ($want != null && ($a != Ty::Never || $b != Ty::Never)) { return $want; }
+    if ($a == Ty::Never) { return $b; }
+    if ($b == Ty::Never) { return $a; }
+    if ($a == Ty::Null && $b != Ty::Null) { return is_opt($b) ? $b : Ty::Opt($b); }
+    if ($b == Ty::Null && $a != Ty::Null) { return is_opt($a) ? $a : Ty::Opt($a); }
+    if ($a != $b && is_number($a) && is_number($b)) {
+        if (!is_whole($a) || !is_whole($b)) { return Ty::Float; }
+        return $a == U64 || $b == U64 ? U64 : Ty::Int;
+    }
+    return !is_opt($a) && is_opt($b) ? $b : $a;
+}
+struct Args { array<Val> $vals; array<string, Ty> $types; }
+struct Written { Val $v; string $code; }
+// Which arguments of a generic function come first: what has a type of its own, then what needs a hint, then functions,
+// whose parameters come from the others. The code is put in order again afterwards.
+function rank(Expr $a, Ty $t, array<string> $generics): int {
+    // A number in `T $value` can be of any type, so what `array<T>` is given counts first.
+    $bare = match ($t) { Named($n, $x) => count($x) == 0 && in_array($n, $generics), default => false };
+    return match ($a->kind) {
+        Lambda($l) => 2,
+        Ref($n) => 2,
+        List($v) => $bare || count($v) == 0 ? 1 : 0,
+        Null => 1,
+        Case($n, $c, $v) => 1,
+        default => $bare ? 1 : 0,
+    };
+}
+// Works out arguments, and with them the type parameters. `$first` means that the type that is wanted counts for more than
+// the arguments do.
+function arguments(Gen &$g, array<string> $generics, array<array<Ty>> $bounds, array<Ty> $types, Ty $ret, array<Expr> $args, ?Ty $want, bool $first, int $pos): Result<Args, Error> {
+    array<string, Ty> $m = [];
+    array<int, Written> $done = [];
+    if (count($generics) > 0) {
+        if ($first && $want != null) { unify($ret, $want, $generics, &$m); }
+        for ($round = 0; $round < 3; $round++) {
+            if ($round == 2 && !$first && $want != null) { unify($ret, $want, $generics, &$m); }
+            foreach ($args as $i => $a) {
+                if (rank($a, $types[$i], $generics) != $round) { continue; }
+                $t = subst($types[$i], $m);
+                ?Ty $hint = null;
+                $sure = !mentions($t, $generics);
+                if ($sure) { $hint = $t; }
+                elseif ($round == 2) {
+                    // `never` stands for what is not known yet.
+                    match ($t) {
+                        Fn($p, $r) => { $hint = Ty::Fn(array_map(fn($t) => mentions($t, $generics) ? Ty::Never : $t, $p), mentions($r, $generics) ? Ty::Never : $r); }
+                        default => {}
+                    }
+                }
+                $items = aside_in(&$g);
+                $v = try gen_expr(&$g, $a, $hint);
+                if ($sure) { $v = try fit(&$g, $v, $t, $a->pos); }
+                $code = aside_out(&$g, $items);
+                unify($t, seen_as($g, $t, $v->ty), $generics, &$m);
+                $done[$i] = new Written($v, $code);
+            }
+            // In `<T, S: Source<T>>` the type for `S` also tells what `T` is.
+            foreach ($generics as $i => $x) {
+                $t = $m[$x] ?? null;
+                if ($t == null || $i >= count($bounds)) { continue; }
+                foreach ($bounds[$i] as $b) { unify($b, seen_as($g, $b, $t), $generics, &$m); }
+            }
+        }
+        if ($want != null) { unify($ret, $want, $generics, &$m); }
+        $found = $m;
+        $none = array_find($generics, fn($x) => !isset($found[$x]));
+        if ($none != null) { return fail($pos, "cannot tell what `" . rtrim($none, "'") . "` is here: write the type, as in `type \$x = ...`"); }
+    }
+    array<Val> $vals = [];
+    foreach ($args as $i => $a) {
+        $t = subst($types[$i], $m);
+        try valid($g, $t, $a->pos);
+        $w = $done[$i] ?? null;
+        if ($w != null) {
+            $g->out .= $w->code;
+            $v = try fit(&$g, $w->v, $t, $a->pos);
+            $vals[] = $v;
+        } else {
+            $v = try expr_as(&$g, $a, $t);
+            $vals[] = $v;
+        }
+    }
+    array<string> $given = [];
+    foreach ($args as $a) {
+        $n = mut_of($a);
+        if ($n == null) { continue; }
+        if (in_array($n, $given)) { return fail($a->pos, "`\$$n` can only be changed by one parameter at a time"); }
+        $given[] = $n;
+        handed_out(&$g, $a);
+    }
+    foreach ($args as $i => $a) { $v = apart_from(&$g, $vals[$i], $a, $given); $vals[$i] = $v; }
+    return Result::Ok(new Args($vals, $m));
+}
+// In `f(&$a, $a->b)` the function can change `$a`, so what it gets of that needs a reference of its own.
+function apart_from(Gen &$g, Val $v, Expr $e, array<string> $given): Val {
+    $n = root_of($e);
+    if ($n == null || $v->own) { return $v; }
+    if (!in_array($n, $given)) { return $v; }
+    $c = own_val(&$g, $v);
+    return val(&$g, $v->ty, $c);
+}
+function given_out(array<Expr> $args): array<string> {
+    array<string> $out = [];
+    foreach ($args as $a) { handed($a, &$out); }
+    return $out;
+}
+// Where `Source<T>` is expected and a struct is given: the `Source<int>` that this struct implements.
+function seen_as(Gen $g, Ty $open, Ty $t): Ty {
+    $n = match ($open) { Named($n, $a) => $n, default => "" };
+    if ($n == "" || !isset($g->interfaces[$n])) { return $t; }
+    return array_find($g->implements($t), fn($i) => match ($i) { Named($k, $a) => $k == $n, default => false }) ?? $t;
+}
+struct Ready { Func $f; string $c; array<Val> $vals; }
+// Works out the arguments of a call, and which version of the function it needs.
+function prepare(Gen &$g, Func $f, array<Expr> $args, ?Ty $want, bool $call, int $pos): Result<Ready, Error> {
+    $o = try in_order("$f->name()", $f->params, $f->defaults, $args, $pos);
+    $r = try arguments(&$g, $f->generics, $f->bounds, array_map(fn($i) => $f->params[$i]->ty, $o->order), $f->ret, $o->args, $want, false, $pos);
+    $vals = $r->vals;
+    foreach ($o->order as $k => $i) { $vals[$i] = $r->vals[$k]; }
+    $name = $g->function_name($f);
+    // A function that is given one gets a version for it, in which that is called without a pointer.
+    array<Direct> $direct = [];
+    $known = "";
+    if ($call && $f->c == null && $f->receives == null && $g->depth < 3) {
+        foreach ($vals as $i => $v) {
+            $id = $g->made[$v->c] ?? ($g->direct[$v->c] ?? 0);
+            if ($id > 0) { $direct[] = new Direct($i, $id); $known .= "\$F{$i}_$id"; }
+        }
+    }
+    if (count($f->generics) == 0) {
+        if ($known != "") {
+            need_direct(&$g, "$name$known", $f, $direct);
+            return Result::Ok(new Ready($f, "$name$known", $vals));
+        }
+        // Not for a method, which was asked for under its own name.
+        $same = $g->funcs[$name] ?? null;
+        if ($same != null) { if ($same->pos == $f->pos) { need_func(&$g, $name, $f, null); } }
+        return Result::Ok(new Ready($f, $name, $vals));
+    }
+    $found = array_map(fn($x) => $r->types[$x], $f->generics);
+    try bounded($g, $f->generics, $f->bounds, $found, "$f->name()", $pos);
+    $name .= "\$L" . implode("\$C", array_map(exact(...), $found)) . "\$R$known";
+    $f = subst_func($f, $r->types);
+    if ($known == "") { need_func(&$g, $name, $f, null); } else { need_direct(&$g, $name, $f, $direct); }
+    return Result::Ok(new Ready($f, $name, $vals));
+}
+// Calls `$c`, which borrows its arguments.
+function call_code(Gen &$g, string $c, array<Val> $vals, Ty $ret): Val {
+    $code = "$c(" . codes($vals) . ")";
+    if ($ret == Ty::Never) {
+        put(&$g, "$code;");
+        put(&$g, "__builtin_unreachable();");
+        return new Val("", $ret, false);
+    }
+    $r = new Val("", $ret, false);
+    if ($ret == Ty::Void) { put(&$g, "$code;"); } else { $r = val(&$g, $ret, $code); }
+    drop_all(&$g, $vals);
+    return $r;
+}
+function dest(Gen &$g, Ty $ty): Val {
+    $c = "t" . new_id(&$g);
+    $t = $ty == Ty::Never ? "int" : cty(&$g, $ty);
+    put(&$g, "$t $c;");
+    return new Val($c, $ty, true);
+}
+function store(Gen &$g, Val $to, Val $v, int $pos): Result<bool, Error> {
+    if ($v->ty == Ty::Never) { return Result::Ok(true); }
+    $v = try fit(&$g, $v, $to->ty, $pos);
+    $c = own_val(&$g, $v);
+    put(&$g, "$to->c = $c;");
+    return Result::Ok(true);
+}
+// A field or an item of `$whole`, which may be about to go away.
+function part_of(Gen &$g, Val $whole, string $c, Ty $ty): Val {
+    if (!$whole->own) { return new Val($c, $ty, false); }
+    $c = own_val(&$g, new Val($c, $ty, false));
+    $v = val(&$g, $ty, $c);
+    drop_val(&$g, $whole);
+    return $v;
+}
+// Writes values into the message that is being made.
+function encode(Gen &$g, array<Val> $vals) {
+    foreach ($vals as $v) { put(&$g, "enc_" . mangle($v->ty) . "(p, $v->c);"); }
+    drop_all(&$g, $vals);
+}
+
+// ---- Calls ----
+
+function gen_named_call(Gen &$g, Expr $e, string $name, array<Expr> $args, ?Ty $want): Result<Val, Error> {
+    if ($name == "count") { $v = fused(&$g, $e); if ($v != null) { return Result::Ok($v); } }
+    if (is_builtin($name) || str_starts_with($name, "__") && $e->pos < $g->std_end) { return builtin(&$g, $name, $args, $e->pos, $want); }
+    if (count($args) == 2 && last($name) == "parallel_map" && std_name($g, $name, $e->pos) == "parallel_map") {
+        $r = range_of($g, $args[0]);
+        if ($r != null) { return gen_expr(&$g, new Expr(Ex::Call("\\parallel_range", [$r->key, $r->value, $args[1]]), $e->pos), $want); }
+    }
+    $v = fused(&$g, $e);
+    if ($v != null) { return Result::Ok($v); }
+    $f = try $g->find($name, $e->pos);
+    $r = try prepare(&$g, $f, $args, $want, true, $e->pos);
+    $t = $r->f->receives;
+    if ($t != null) {
+        if ($g->receives != $t) {
+            $m = show($t);
+            return fail($e->pos, "`$name()` receives $m messages, so only a function that `receives $m` can call it (or `spawn` it)");
+        }
+    }
+    // So that a crash in there can tell who called.
+    if (($f->pos < $g->std_end || $f->c != null) && $e->pos >= $g->std_end) { put(&$g, "p->at = " . $g->line($e->pos) . ";"); }
+    return Result::Ok(call_code(&$g, $r->c, $r->vals, $r->f->ret));
+}
+function gen_method(Gen &$g, Expr $e, Expr $obj, string $name, array<Expr> $args, ?Ty $want): Result<Val, Error> {
+    $o = try gen_expr(&$g, $obj, null);
+    if (is_opt($o->ty)) { return fail($e->pos, "this can be null (" . show($o->ty) . "): check it with `!= null` first"); }
+    $i = $g->interface_of($o->ty);
+    if ($i != null) {
+        $m = array_find($i->methods, fn($m) => $m->name == $name);
+        if ($m == null) { return fail($e->pos, "`" . show($o->ty) . "` has no method `$name()`"); }
+        $c = need_method(&$g, $o->ty, $name);
+        $r = try prepare(&$g, $m, $args, $want, false, $e->pos);
+        return Result::Ok(call_code(&$g, $c, array_merge([apart_from(&$g, $o, $obj, given_out($args))], $r->vals), $r->f->ret));
+    }
+    $m = $g->method_of($o->ty, $name);
+    if ($m == null) {
+        // A field that holds a function.
+        $s = $g->struct_of($o->ty);
+        if ($s != null) {
+            if (array_any($s->fields, fn($f) => $f->name == $name && match ($f->ty) { Fn($p, $r) => true, default => false })) {
+                $ty = try field_ty($g, $o->ty, $name, $e->pos);
+                return apply(&$g, part_of(&$g, $o, "$o->c->f_$name", $ty), $args, $e->pos);
+            }
+        }
+        $n = match ($o->ty) { Named($n, $a) => $n, default => "" };
+        if (isset($g->funcs["f_" . in_c("$n::$name")])) { return fail($e->pos, "`$name()` is static, so it belongs to the type: write `$n::$name()`"); }
+        return fail($e->pos, show($o->ty) . " has no method `$name()`");
+    }
+    if ($m->private && !visible($g->units, $m->pos, $e->pos)) {
+        return fail($e->pos, "`$name()` of " . show($o->ty) . " is private to " . owner($g->units, $m->pos));
+    }
+    $c = "m_" . mangle($o->ty) . "\$$name";
+    need_func(&$g, $c, $m, $o->ty);
+    $r = try prepare(&$g, $m, $args, $want, false, $e->pos);
+    return Result::Ok(call_code(&$g, $c, array_merge([apart_from(&$g, $o, $obj, given_out($args))], $r->vals), $r->f->ret));
+}
+function gen_spawn(Gen &$g, string $name, array<Expr> $args, bool $link, int $pos): Result<Val, Error> {
+    $line = $g->line($pos);
+    $f = try $g->find($name, $pos);
+    $r = try prepare(&$g, $f, $args, null, false, $pos);
+    $f = $r->f;
+    if ($f->ret != Ty::Void && $f->ret != Ty::Never) {
+        return fail($pos, "`$name()` returns " . show($f->ret) . ", which nobody would get: send it as a message instead");
+    }
+    foreach ($f->params as $p) { try sendable($g, $p->ty, $pos); }
+    encode(&$g, $r->vals);
+    $g->spawned[$r->c] = $f;
+    $shown = str_replace("\\", "\\\\", $f->name);
+    return Result::Ok(val(&$g, Ty::Pid($f->receives ?? Ty::Void), "rt_spawn(p, $line, s_$r->c, \"$shown\", " . ($f->max ?? 0) . ", " . ($link ? "true" : "false") . ")"));
+}
+function apply(Gen &$g, Val $f, array<Expr> $args, int $pos): Result<Val, Error> {
+    match ($f->ty) {
+        Fn($params, $ret) => {
+            if (count($params) != count($args)) { return fail($pos, "this function takes " . count($params) . ", not " . count($args)); }
+            $vals = [$f];
+            $types = "";
+            foreach ($args as $i => $a) {
+                $v = try expr_as(&$g, $a, $params[$i]);
+                $vals[] = $v;
+                $t = cty(&$g, $params[$i]);
+                $types .= ", $t";
+            }
+            $id = $g->direct[$f->c] ?? 0;
+            if ($id > 0) { return Result::Ok(call_code(&$g, "c$id", $vals, $ret)); }
+            $r = cty(&$g, $ret);
+            return Result::Ok(call_code(&$g, "(($r (*)(clo *$types))$f->c->vt->call)", $vals, $ret));
+        }
+        default => return fail($pos, show($f->ty) . " is not a function"),
+    }
+}
+
+// ---- Functions as values ----
+
+struct Kept { string $name; Ty $ty; string $c; }
+struct CParam { string $ty; string $name; }
+struct LambdaCode { Ty $ret; array<CParam> $params; }
+function kept_text(array<Kept> $all, string $pattern): string { return each_field(array_map(fn($k) => new Param($k->ty, $k->name), $all), $pattern); }
+// A function as a value. The variables from around it that it uses are copied into it.
+function gen_lambda(Gen &$g, Lambda $l, ?Ty $want, int $pos): Result<Val, Error> {
+    $hints = array_map(fn($p) => Ty::Never, $l->params);
+    ?Ty $want_ret = null;
+    match (wanted($want)) {
+        Fn($p, $r) => {
+            if (count($p) != count($l->params)) { return fail($pos, "this function has to take " . count($p) . " parameters, not " . count($l->params)); }
+            $hints = $p;
+            $want_ret = $r;
+        }
+        default => {}
+    }
+    array<Ty> $types = [];
+    foreach ($l->params as $i => $p) {
+        $t = $p->ty ?? $hints[$i];
+        // In `fn($to) => Msg::Get($to)` the case tells the type.
+        if ($t == Ty::Never) { $t = case_param($g, $l->body, $p->name) ?? $t; }
+        if ($t == Ty::Never) { return fail($pos, "write the type of `\$$p->name`, as in `fn(int \$$p->name) => ...`"); }
+        try valid($g, $t, $pos);
+        $types[] = $t;
+    }
+    array<Node> $nodes = [];
+    visit_body($l->body, &$nodes);
+    array<string, bool> $changed = [];
+    assigned_body($l->body, $g->muts, &$changed);
+    array<string, bool> $used = [];
+    array<string, int> $inside = [];
+    array<Kept> $kept = [];
+    foreach ($nodes as $n) {
+        match ($n) {
+            Var($n) => {
+                if (isset($used[$n]) || array_any($l->params, fn($p) => $p->name == $n)) { continue; }
+                $used[$n] = true;
+                $x = $g->local($n);
+                if ($x == null) { continue; }
+                $id = $g->direct[$x->c] ?? 0;
+                if ($id > 0 && !isset($changed[$n])) { $inside[$n] = $id; }
+                $v = try gen_expr(&$g, var_expr($n, $pos), null);
+                $c = own_val(&$g, $v);
+                $kept[] = new Kept($n, $v->ty, $c);
+            }
+            default => {}
+        }
+    }
+    // From here on inside the new function.
+    $id = new_id(&$g);
+    $ret = $l->ret;
+    if ($ret == null && $want_ret != null) { if ($want_ret != Ty::Never) { $ret = $want_ret; } }
+    if ($ret != null) { try valid($g, $ret, $pos); }
+    if ($ret == null && match ($l->body) { Block($b) => true, One($e) => false }) { return fail($pos, "write what this function returns, as in `fn(int \$x): int { ... }`"); }
+    $scopes = $g->scopes;
+    $loops = $g->loops;
+    $known = $g->known;
+    $steady = $g->steady;
+    $rows = $g->rows;
+    $items = $g->items;
+    $old_ret = $g->ret;
+    $receives = $g->receives;
+    $direct = $g->direct;
+    text_in(&$g);
+    $g->scopes = [[]];
+    $g->loops = [];
+    $g->known = [];
+    $g->steady = [];
+    $g->rows = [];
+    $g->items = [];
+    $g->ret = $ret ?? Ty::Null;
+    $g->receives = null;
+    $g->direct = [];
+    $made = try lambda_body(&$g, $l, $id, $types, $kept, $inside, $changed, $ret);
+    $g->scopes = $scopes;
+    $g->loops = $loops;
+    $g->known = $known;
+    $g->steady = $steady;
+    $g->rows = $rows;
+    $g->items = $items;
+    $g->ret = $old_ret;
+    $g->receives = $receives;
+    $g->direct = $direct;
+    $body = text_out(&$g);
+    $r = $made->ret == Ty::Never ? "void" : cty(&$g, $made->ret);
+    $f = new FuncCode($r, "c$id", $made->params, $body);
+    $g->written[] = $f;
+    $fields = "";
+    foreach ($kept as $k) { $fields .= $g->c_type($k->ty) . " v_$k->name; "; }
+    $g->protos .= "struct c$id\$env { int64_t rc; const struct clo_type *vt; $fields};\nstatic const struct clo_type c$id\$vt;\n" . prototype($f) . ";\n";
+    $g->code .= "\nstatic void c$id\$free(Proc *p, void *a) { struct c$id\$env *x = a; " . kept_text($kept, "rel_@M(p, x->v_@N); ") . "rt_free(p, x, sizeof *x); }\n"
+        . "static void c$id\$enc(Proc *p, void *a) { struct c$id\$env *x = a; " . kept_text($kept, "enc_@M(p, x->v_@N); ") . "}\n"
+        . "static void *c$id\$dec(Proc *p) { struct c$id\$env *x = rt_alloc(p, sizeof *x); x->rc = 1; x->vt = &c$id\$vt; " . kept_text($kept, "x->v_@N = dec_@M(p); ") . "return x; }\n"
+        . "static const struct clo_type c$id\$vt = { c$id, c$id\$free, c$id\$enc, c$id\$dec };\n";
+    $v = val(&$g, Ty::Fn($types, $made->ret), "rt_alloc(p, sizeof(struct c$id\$env))");
+    put(&$g, "$v->c->rc = 1; $v->c->vt = &c$id\$vt;");
+    foreach ($kept as $k) { put(&$g, "((struct c$id\$env *)$v->c)->v_$k->name = $k->c;"); }
+    $g->made[$v->c] = $id;
+    return Result::Ok($v);
+}
+// The type of a parameter that is all that the body gives to a field of a case.
+function case_param(Gen $g, Body $b, string $n): ?Ty {
+    match ($b) {
+        One($e) => {
+            match ($e->kind) {
+                Case($of, $case, $args) => {
+                    $d = $g->enums[$of] ?? null;
+                    if ($d == null) { return null; }
+                    if (count($d->generics) > 0) { return null; }
+                    $c = array_find($d->cases, fn($c) => $c->name == $case);
+                    if ($c == null) { return null; }
+                    foreach ($args as $i => $a) { if (var_of($a) == $n) { if ($i < count($c->fields)) { return $c->fields[$i]->ty; } return null; } }
+                    return null;
+                }
+                default => return null,
+            }
+        }
+        default => return null,
+    }
+}
+// A parameter in C. The caller keeps its value, so only a function that changes it needs a reference of its own.
+function add_param(Gen &$g, string $name, Ty $t, bool $changed): CParam {
+    $c = "v_$name";
+    $r = new CParam(cty(&$g, $t), $c);
+    if ($changed && $g->heap($t)) { put(&$g, "ret_" . mangle($t) . "($c);"); }
+    match ($t) {
+        Ref($x) => { add_local(&$g, new Local($name, "(*$c)", $x, true)); }
+        default => { add_local(&$g, new Local($name, $c, $t, !$changed)); }
+    }
+    return $r;
+}
+function lambda_body(Gen &$g, Lambda $l, int $id, array<Ty> $types, array<Kept> $kept, array<string, int> $direct, array<string, bool> $changed, ?Ty $ret): Result<LambdaCode, Error> {
+    $params = [new CParam("clo *", "self")];
+    foreach ($kept as $k) {
+        $c = declare_var(&$g, $k->name, $k->ty, "((struct c$id\$env *)self)->v_$k->name");
+        if (isset($direct[$k->name])) { $g->direct[$c] = $direct[$k->name]; }
+        $own = isset($changed[$k->name]);
+        lend(&$g, $c, !$own);
+        if ($own && $g->heap($k->ty)) { put(&$g, "ret_" . mangle($k->ty) . "($c);"); }
+    }
+    foreach ($l->params as $i => $p) { $x = add_param(&$g, $p->name, $types[$i], isset($changed[$p->name])); $params[] = $x; }
+    match ($l->body) {
+        Block($b) => {
+            $r = $ret ?? Ty::Void;
+            $ends = try gen_block(&$g, $b);
+            if (!$ends) {
+                if ($r != Ty::Void) { return fail(count($b) > 0 ? $b[count($b) - 1]->pos : 0, "this function can reach its end without returning " . show($r)); }
+                leave(&$g, 0);
+            }
+            return Result::Ok(new LambdaCode($r, $params));
+        }
+        One($e) => {
+            $v = try gen_expr(&$g, $e, $ret);
+            if ($ret == null && $v->ty == Ty::Null) { return fail($e->pos, "write what this function returns, as in `fn(): ?int => null`"); }
+            $r = $ret ?? $v->ty;
+            if ($r == Ty::Void || $r == Ty::Never) {
+                // What the expression gives is not needed.
+                drop_val(&$g, $v);
+                leave(&$g, 0);
+                return Result::Ok(new LambdaCode($r, $params));
+            }
+            $v = try fit(&$g, $v, $r, $e->pos);
+            $c = own_val(&$g, $v);
+            $c = tmp(&$g, $r, $c);
+            leave(&$g, 0);
+            put(&$g, "return $c;");
+            return Result::Ok(new LambdaCode($r, $params));
+        }
+    }
+}
+// A function in C, before it is written out.
+struct FuncCode { string $ret; string $name; array<CParam> $params; string $body; }
+function prototype(FuncCode $f): string {
+    $list = implode(", ", array_map(fn($p) => "$p->ty $p->name", $f->params));
+    return "static $f->ret $f->name(" . ($list == "" ? "void" : $list) . ")";
+}
+// `$alone`: in a program without processes, which has no small stacks. When the small stack of a process is full, the call is made again on its large
+// stack. A function whose frame turns out too big for a small stack is compiled with `FAR_name` set, and then always runs
+// on the large one.
+function function_code(FuncCode $f, bool $alone): string {
+    $proto = prototype($f);
+    if ($alone) { return "$proto {\nif (RT_LOW(p)) {}\n{$f->body}}\n"; }
+    $ret = $f->ret;
+    $name = $f->name;
+    $list = "";
+    $args = "";
+    $fields = "";
+    $from = "";
+    foreach ($f->params as $i => $p) {
+        $comma = $i > 0 ? ", " : "";
+        $list .= "$comma$p->ty $p->name";
+        $args .= "$comma$p->name";
+        $fields .= "$p->ty $p->name; ";
+        $from .= "{$comma}x->$p->name";
+    }
+    if ($list == "") { $list = "void"; }
+    $void = $ret == "void";
+    $field = $void ? "" : "$ret r; ";
+    $set = $void ? "" : "x->r = ";
+    $get = $void ? "" : " return x.r;";
+    $direct = $void ? "{ $name\$body($args); return; }" : "return $name\$body($args);";
+    $far = $void ? "{ $name\$far($args); return; }" : "return $name\$far($args);";
+    $comma = $args == "" ? "" : ", ";
+    return "struct $name\$args { char none; $fields$field};
+static NOINLINE __attribute__((cold)) $ret $name\$far($list);
+#ifdef FAR_$name
+static NOINLINE $ret $name\$body($list);
+$proto { if (likely(p->on_big)) $direct $far }
+static NOINLINE $ret $name\$body($list) {
+#else
+#define $name\$body $name
+$proto {
+#endif
+if (RT_LOW(p)) $far
+{$f->body}}
+static void $name\$run(void *a) { struct $name\$args *x = a; $set$name\$body($from); }
+static NOINLINE __attribute__((cold)) $ret $name\$far($list) { struct $name\$args x = { 0$comma$args }; rt_far(p, $name\$run, &x);$get }
+";
+}
+// `try e`: gives the value, or returns the error from the function.
+function gen_try(Gen &$g, Expr $e, int $pos): Result<Val, Error> {
+    $v = try gen_expr(&$g, $e, null);
+    $ret = $g->ret;
+    if (is_opt($v->ty) && is_opt($ret)) {
+        if (!$v->own) { $v->c = tmp(&$g, $v->ty, $v->c); }
+        $t = inner($v->ty);
+        put(&$g, "if (!" . $g->present($t, $v->c) . ") {");
+        leave(&$g, 0);
+        put(&$g, "return " . none_of($g, $ret) . ";\n}");
+        reg(&$g, $ret);
+        return Result::Ok(new Val($g->heap($t) ? $v->c : "$v->c.v", $t, $v->own));
+    }
+    $a = result_types($v->ty);
+    $b = result_types($ret);
+    if (count($a) == 2 && count($b) == 2) {
+        if ($a[1] != $b[1]) { return fail($pos, "the error is " . show($a[1]) . ", but this function returns " . show($ret)); }
+        put(&$g, "if ($v->c->tag == 1) {");
+        $error = own_val(&$g, new Val("$v->c->u.c_Err.a0", $a[1], false));
+        $error = tmp(&$g, $a[1], $error);
+        drop_val(&$g, $v);
+        leave(&$g, 0);
+        $r = val(&$g, $ret, "rt_alloc(p, sizeof(" . mangle($ret) . "))");
+        put(&$g, "$r->c->rc = 1;\n$r->c->tag = 1;\n$r->c->u.c_Err.a0 = $error;\nreturn $r->c;\n}");
+        return Result::Ok(part_of(&$g, $v, "$v->c->u.c_Ok.a0", $a[0]));
+    }
+    if (is_opt($v->ty) || count($a) == 2) { return fail($pos, "`try` on " . show($v->ty) . " needs a function that returns one too, but this one returns " . show($ret)); }
+    return fail($pos, "`try` needs a `Result<T, E>` or a `?T`, found " . show($v->ty));
+}
+function result_types(Ty $t): array<Ty> { return match ($t) { Named($n, $a) => $n == "Result" ? $a : [], default => [] }; }
+
+// ---- Chains of array functions in a single loop ----
+
+// The name of a function of the standard library, or nothing if a program calls one of its own.
+function std_name(Gen $g, string $name, int $pos): string {
+    if ($pos < $g->std_end) { return ""; }
+    match ($g->find($name, $pos)) {
+        Ok($f) => return $f->pos < $g->std_end ? ltrim($name, "\\") : "",
+        Err($e) => return "",
+    }
+}
+function is_named(Expr $e): bool { return match ($e->kind) { Named($n, $v) => true, default => false }; }
+// The first and the last number of `range($a, $b)`.
+function range_of(Gen $g, Expr $e): ?Pair {
+    match ($e->kind) {
+        Call($n, $a) => {
+            if (count($a) != 2 || last($n) != "range") { return null; }
+            if (is_named($a[0]) || is_named($a[1]) || std_name($g, $n, $e->pos) != "range") { return null; }
+            return new Pair($a[0], $a[1]);
+        }
+        default => return null,
+    }
+}
+struct Small { string $name; Expr $body; }
+// `fn($x) => ...` without a type and with a simple body: the name, and the body.
+function small_lambda(Expr $e): ?Small {
+    match ($e->kind) {
+        Lambda($l) => {
+            if (count($l->params) != 1 || $l->ret != null) { return null; }
+            if ($l->params[0]->ty != null) { return null; }
+            match ($l->body) {
+                One($b) => { if (!simple_expr($b)) { return null; } return new Small($l->params[0]->name, $b); }
+                default => return null,
+            }
+        }
+        default => return null,
+    }
+}
+struct Step { bool $map; Small $f; }
+// Takes `array_map()` and `array_filter()` around each other apart, if their functions are small. Gives the array that all
+// starts with, and what is done to each item.
+function chain(Gen $g, Expr $e, array<Step> &$steps): Expr {
+    match ($e->kind) {
+        Call($n, $a) => {
+            $short = last($n);
+            if (count($a) != 2 || $short != "array_map" && $short != "array_filter") { return $e; }
+            if (std_name($g, $n, $e->pos) != $short) { return $e; }
+            $map = $short == "array_map";
+            $f = small_lambda($a[$map ? 0 : 1]);
+            if ($f == null) { return $e; }
+            $from = chain($g, $a[$map ? 1 : 0], &$steps);
+            $steps[] = new Step($map, $f);
+            return $from;
+        }
+        default => return $e,
+    }
+}
+const SINKS = ["count", "array_sum", "array_any", "array_all", "array_map", "array_filter"];
+struct Tried { ?Val $v; string $code; }
+// `array_sum(array_map($f, array_filter($list, $g)))` and the like in a single loop, without the arrays in between, as
+// iterators in Rust do it. None if it is something else, or if there is a mistake in it, which the usual way then reports.
+function fused(Gen &$g, Expr $e): ?Val {
+    match ($e->kind) {
+        Call($name, $args) => {
+            $sink = last($name);
+            if (!in_array($sink, SINKS)) { return null; }
+            if ($name != "count" && ($sink == "count" || std_name($g, $name, $e->pos) != $sink)) { return null; }
+            array<Step> $steps = [];
+            $from = $e;
+            ?Small $end = null;
+            $least = 1;
+            if ($sink == "array_map" || $sink == "array_filter") {
+                $from = chain($g, $e, &$steps);
+                $least = 2;
+            } elseif ($sink == "array_any" || $sink == "array_all") {
+                if (count($args) != 2) { return null; }
+                $from = chain($g, $args[0], &$steps);
+                $end = small_lambda($args[1]);
+                if ($end == null) { return null; }
+            } else {
+                if (count($args) != 1) { return null; }
+                $from = chain($g, $args[0], &$steps);
+            }
+            $range = range_of($g, $from);
+            if (count($steps) < $least && ($range == null || $sink == "count" || $least == 2 && count($steps) == 0)) { return null; }
+            $r = try_fuse(&$g, $sink, $from, $range, $steps, $end, $e->pos);
+            $v = $r->v;
+            if ($v == null) { return null; }
+            $to = dest(&$g, $v->ty);
+            put(&$g, "{\n$r->code$to->c = $v->c;\n}");
+            return $to;
+        }
+        default => return null,
+    }
+}
+// All of it is tried on a copy.
+function try_fuse(Gen &$g, string $sink, Expr $from, ?Pair $range, array<Step> $steps, ?Small $end, int $pos): Tried {
+    $copy = $g;
+    $copy->out = "";
+    match (fuse(&$copy, $sink, $from, $range, $steps, $end, $pos)) {
+        Ok($v) => {
+            $code = $copy->out;
+            $copy->out = $g->out;
+            $g = $copy;
+            return new Tried($v, $code);
+        }
+        Err($e) => return new Tried(null, ""),
+    }
+}
+struct Doing { ?string $to; Expr $e; }
+struct Plan { array<Doing> $parts; string $now; Ty $ty; }
+function no_fuse(int $pos): Result<Plan, Error> { return fail($pos, "not made for this"); }
+// A small number would be an int in the loop, and then wrap elsewhere.
+function is_odd(Ty $t): bool { return $t != wide($t) || no_type($t); }
+// What is done with an item, and its type at the end of that. This is for a copy too.
+function plan_steps(Gen $g, array<Step> $steps, string $item, Ty $ty, bool $range, int $id, int $pos): Result<Plan, Error> {
+    $g->scopes[] = [];
+    if (!$range) { declare_var(&$g, $item, $ty, "0"); }
+    $plan = new Plan([], $item, $ty);
+    foreach ($steps as $k => $s) {
+        $body = rename($s->f->body, $s->f->name, $plan->now);
+        if (!$s->map) { $plan->parts[] = new Doing(null, $body); continue; }
+        $v = try gen_expr(&$g, $body, null);
+        if (is_odd($v->ty)) { return no_fuse($pos); }
+        $plan->now = "m$k\$$id";
+        $plan->ty = $v->ty;
+        declare_var(&$g, $plan->now, $v->ty, "0");
+        $plan->parts[] = new Doing($plan->now, $body);
+    }
+    return Result::Ok($plan);
+}
+function fuse(Gen &$g, string $sink, Expr $from, ?Pair $range, array<Step> $steps, ?Small $last, int $pos): Result<Val, Error> {
+    $id = new_id(&$g);
+    $depth = count($g->scopes);
+    $item = "i\$$id";
+    $list = "l\$$id";
+    $end = "e\$$id";
+    $out = "o\$$id";
+    $g->scopes[] = [];
+    $ty = Ty::Int;
+    if ($range != null) {
+        try gen_stmt(&$g, new Stmt(St::Let(Ty::Int, $item, $range->key), $pos));
+        try gen_stmt(&$g, new Stmt(St::Let(Ty::Int, $end, $range->value), $pos));
+    } else {
+        $v = try gen_expr(&$g, $from, null);
+        $ty = item_type($v->ty) ?? Ty::Void;
+        if ($ty == Ty::Void) { return fail($pos, "not made for this"); }
+        $c = own_val(&$g, $v);
+        declare_var(&$g, $list, $v->ty, $c);
+    }
+    if (is_odd($ty)) { return fail($pos, "not made for this"); }
+    $plan = try plan_steps($g, $steps, $item, $ty, $range != null, $id, $pos);
+    $ty = $plan->ty;
+    $o = var_expr($out, $pos);
+    $now = var_expr($plan->now, $pos);
+    $zero = int_expr(0, $pos);
+    $one = int_expr(1, $pos);
+    $start = St::Let(null, $out, $zero);
+    $do = St::Set($o, "+", $one);
+    if ($sink == "array_sum") {
+        if (!is_number($ty)) { return fail($pos, "not made for this"); }
+        $start = St::Let(wide($ty), $out, $zero);
+        $do = St::Set($o, "+", $now);
+    } elseif ($last != null) {
+        $any = $sink == "array_any";
+        $c = rename($last->body, $last->name, $plan->now);
+        $start = St::Let(null, $out, new Expr(Ex::Bool(!$any), $pos));
+        $do = St::If($any ? $c : new Expr(Ex::Not($c), $pos), [new Stmt(St::Let(null, $out, new Expr(Ex::Bool($any), $pos)), $pos), new Stmt(St::Break, $pos)], []);
+    } elseif ($sink != "count") {
+        $start = St::Let(Ty::Arr($ty), $out, new Expr(Ex::List([]), $pos));
+        $do = St::Push($o, $now);
+    }
+    $inner = [new Stmt($do, $pos)];
+    foreach (array_reverse($plan->parts) as $x) {
+        $to = $x->to;
+        if ($to != null) { $inner = array_merge([new Stmt(St::Let(null, $to, $x->e), $pos)], $inner); }
+        else { $inner = [new Stmt(St::If($x->e, $inner, []), $pos)]; }
+    }
+    try gen_stmt(&$g, new Stmt($start, $pos));
+    if ($range != null) {
+        $c = new Expr(Ex::Bin("<=", var_expr($item, $pos), var_expr($end, $pos)), $pos);
+        try gen_stmt(&$g, new Stmt(St::Loop($c, $inner, [new Stmt(St::Set(var_expr($item, $pos), "+", $one), $pos)]), $pos));
+    } else {
+        try gen_stmt(&$g, new Stmt(St::Foreach(var_expr($list, $pos), null, $item, $inner), $pos));
+    }
+    $v = try gen_expr(&$g, $o, null);
+    $c = own_val(&$g, $v);
+    $c = tmp(&$g, $v->ty, $c);
+    leave(&$g, $depth);
+    $g->scopes = array_slice($g->scopes, 0, count($g->scopes) - 1);
+    return Result::Ok(new Val($c, $v->ty, $g->heap($v->ty)));
+}

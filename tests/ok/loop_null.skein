@@ -1,0 +1,7 @@
+function main() {
+    ?int $x = null;
+    $n = 0;
+    while ($x == null) { $n++; if ($n > 3) { $x = $n; } }
+    echo $x + 1, "\n";
+}
+// out: 5

@@ -1,0 +1,2 @@
+import "math.skein";
+function more(int $x): int { return $x + 1; }

@@ -1,0 +1,1 @@
+struct Z { int $a; static function f() {} function f() {} } function main() {} // error: `Z` has two methods named `f`

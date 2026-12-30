@@ -1,0 +1,104 @@
+// `skein fmt`: sets the indentation, and takes out spaces at the end of lines and extra empty lines. It leaves the rest as
+// it was written. The result has to have the same tokens, or nothing is changed.
+import "lexer.skein";
+
+function format(string $src): Result<string, Error> {
+    $before = try lex($src, 0, strlen($src));
+    $out = indent($src);
+    $after = try lex($out, 0, strlen($out));
+    if (count($before) != count($after)) { return Result::Ok($src); }
+    foreach ($before as $i => $t) { if (!same_token($t->tok, $after[$i]->tok)) { return Result::Ok($src); } }
+    return Result::Ok($out);
+}
+// Without the positions that are kept inside of strings with values in them.
+function same_token(Tok $a, Tok $b): bool {
+    if ($a == $b) { return true; }
+    $x = parts_of($a);
+    $y = parts_of($b);
+    if ($x == null || $y == null) { return false; }
+    if (count($x) != count($y)) { return false; }
+    foreach ($x as $i => $p) { if ($p != $y[$i] && !(is_code($p) && is_code($y[$i]))) { return false; } }
+    return true;
+}
+function parts_of(Tok $t): ?array<Part> { return match ($t) { Str($p) => $p, default => null }; }
+function is_code(Part $p): bool { return match ($p) { Code($a, $b) => true, default => false }; }
+
+struct Layout {
+    // For each open bracket, how far the line that it is on is indented.
+    array<int> $open;
+    // The sign that ends the string or the comment that goes on over lines, or 0.
+    int $quote;
+    // Whether the last line ended a statement, or opened something.
+    bool $done;
+    function inside(): int { return count($this->open) == 0 ? 0 : $this->open[count($this->open) - 1] + 1; }
+}
+function indent(string $src): string {
+    $out = "";
+    $l = new Layout([], 0, true);
+    $empty = true;
+    $lines = explode("\n", $src);
+    if ($lines[count($lines) - 1] == "") { $lines = array_slice($lines, 0, count($lines) - 1); }
+    foreach ($lines as $line) {
+        if (str_ends_with($line, "\r")) { $line = substr($line, 0, strlen($line) - 1); }
+        if ($l->quote != 0) {
+            scan(&$l, $line, $l->inside());
+            $out .= ($l->quote == 0 ? rtrim($line) : $line) . "\n";
+            continue;
+        }
+        $text = trim($line);
+        if ($text == "") {
+            if (!$empty) { $out .= "\n"; }
+            $empty = true;
+            continue;
+        }
+        $closing = 0;
+        while ($closing < strlen($text)) {
+            $c = ord($text, $closing);
+            if ($c != 125 && $c != 41 && $c != 93) { break; }
+            $closing++;
+        }
+        $depth = 0;
+        if ($closing > 0) {
+            if ($closing <= count($l->open)) { $depth = $l->open[count($l->open) - $closing]; }
+        } else {
+            $more = !$l->done && !str_starts_with($text, "//") && !str_starts_with($text, "/*") && !str_starts_with($text, "{");
+            $depth = $l->inside() + ($more ? 1 : 0);
+        }
+        $out .= str_repeat("    ", $depth);
+        scan(&$l, $text, $depth);
+        $out .= ($l->quote != 0 ? ltrim($line) : $text) . "\n";
+        $empty = false;
+    }
+    return rtrim($out) . "\n";
+}
+// Follows the brackets of a line, and the strings and comments that hide them.
+function scan(Layout &$l, string $line, int $depth) {
+    $end = strlen($line);
+    $i = 0;
+    while ($i < $end) {
+        $c = ord($line, $i);
+        $next = at($line, $i + 1, $end);
+        $i++;
+        $q = $l->quote;
+        if ($q == 42) {
+            if ($c == 42 && $next == 47) { $l->quote = 0; $i++; }
+            continue;
+        }
+        if ($q != 0) {
+            if ($c == 92) { $i++; } elseif ($c == $q) { $l->quote = 0; }
+            continue;
+        }
+        if ($c == 47 && $next == 47) { return; }
+        if ($c == 47 && $next == 42) { $l->quote = 42; $i++; continue; }
+        match ($c) {
+            34, 39 => { $l->quote = $c; $l->done = false; }
+            40, 91, 123 => { $l->open[] = $depth; $l->done = true; }
+            41, 93, 125 => {
+                if (count($l->open) > 0) { $l->open = array_slice($l->open, 0, count($l->open) - 1); }
+                $l->done = $c == 125;
+            }
+            59, 44 => { $l->done = true; }
+            default => { if (!is_space($c)) { $l->done = false; } }
+        }
+    }
+}

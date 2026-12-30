@@ -1,0 +1,2 @@
+function fib(int $n): int { return $n < 2 ? $n : fib($n - 1) + fib($n - 2); }
+function main() { echo fib(38), "\n"; }

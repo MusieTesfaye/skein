@@ -1,0 +1,15 @@
+// Run by tests/run.rs, in a directory of its own.
+function show(Result<string, string> $r): string { return match ($r) { Ok($v) => "ok($v)", Err($e) => $e }; }
+function main(System $sys) {
+    $all = $sys->files()->within($sys->args[0]);
+    echo show($all->write("in/a", "one\n")), show($all->append("in/a", "two")), show($all->read("in/a")), "\n";
+    $in = $all->within("in");
+    foreach (["../secret", "/etc/passwd", "link", "a" . chr(0) . "x", ".", "", "none", "../in/a"] as $p) { echo show($in->read($p)), "\n"; }
+    echo show($in->readonly()->write("a", "")), "\n", show($in->write("../new", "x")), "\n", show($in->write("link", "x")), "\n";
+    echo show($in->delete("../secret")), "\n", show($in->delete("..")), "\n", show($in->rename("a", "../b")), "\n", show($all->within("out")->read("passwd")), "\n";
+    echo show($in->rename("a", "b")), $in->exists("b"), $in->exists("a"), $all->is_dir("in"), " ", implode(",", unwrap($all->list("."))), "\n";
+    echo show($all->make_dir("d")), show($all->delete("d")), show($all->delete("d")), "\n";
+    $n = 0;
+    while (true) { $l = $sys->read_line(); if ($l == null) { break; } $n++; echo "[$l]"; }
+    echo $n, "\n";
+}

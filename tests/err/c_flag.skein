@@ -1,0 +1,2 @@
+extern "-Wl,x" { } // error: not the name of a library
+function main() {}

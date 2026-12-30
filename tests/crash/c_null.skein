@@ -1,0 +1,2 @@
+extern "c" { function g(string $x): string = "getenv"; }
+function main() { g("SKEIN_NOT_SET"); } // crash: gave NULL, but it was declared without a `?`

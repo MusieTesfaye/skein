@@ -1,0 +1,11 @@
+import "geo/geo.skein";
+use Geo\Point;
+function a(Point $p) { echo $p->y; } // error: `y` of `Geo\Point` is private to `Geo`
+function b(Point $p) { $p->y = 1; }
+function c(Point $p) { $p->y += 1; }
+function d(Point $p): Point { return $p with { y: 2 }; }
+function e(): Point { return new Point(1, 2); } // error: `Geo\Point` has private fields, so only code in `Geo` can make one
+function f(Point $p): int { return $p->hidden(); } // error: `hidden()` of Geo\Point is private to `Geo`
+function g(array<Point> $l) { for ($i = 0; $i < 2; $i++) { $l[$i]->y = 3; echo $l[$i]->y; } }
+function ok(Point $p): Point { $p->x = 5; return $p with { x: $p->x + 1 }; }
+function main() { ok(Geo\point()); }

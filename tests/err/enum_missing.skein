@@ -1,0 +1,1 @@
+interface S { function f(): string; } enum Z implements S { case A; } function main() {} // error: `Z` implements `S`, so it needs `function f(): string`

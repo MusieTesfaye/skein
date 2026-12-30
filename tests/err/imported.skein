@@ -1,0 +1,1 @@
+import "nowhere.skein"; function main() {} // error: cannot read nowhere.skein

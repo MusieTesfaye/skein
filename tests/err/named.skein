@@ -1,0 +1,10 @@
+struct P { int $x; ?P $n; static function make(): self { return new self(1, null); } function go(int $a, int $b = 2): int { return $a; } }
+enum E { case B(int $v); }
+function a(P $p) { $p->go(b: 1); } // error: `a` of `go()` is missing
+function b(P $p) { $p->go(1, a: 2); } // error: `a` is given twice
+function c(P $p) { $p->go(b: 1, 2); } // error: arguments without a name come before those with one
+function d(P $p) { $p->go(1, c: 2); } // error: `go()` has no parameter `c`: it takes int $a, int $b
+function e() { echo strlen(string: "a"); } // error: not for built-in ones, and not for those in a variable
+function f() { $f = fn(int $x) => $x; echo $f(x: 1); } // error: not for built-in ones, and not for those in a variable
+function g() { $x = E::B(w: 1); } // error: `E::B` has no parameter `w`: it takes int $v
+function main() {}

@@ -1,0 +1,2 @@
+// Counts 5,000,000 numbers in a map with 200,000 keys.
+function main() { array<int, int> $m = []; $x = 1; for ($i = 0; $i < 5000000; $i++) { $x = ($x * 1103515245 + 12345) & 2147483647; $k = $x % 200000; $m[$k] = ($m[$k] ?? 0) + 1; } $n = 0; foreach ($m as $k => $v) { $n ^= $k * $v; } echo count($m), " ", $n, "\n"; }

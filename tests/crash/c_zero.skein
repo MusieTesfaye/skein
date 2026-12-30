@@ -1,0 +1,2 @@
+extern "c" { function l(string $x): u64 = "strlen"; }
+function main() { l("a\0b"); } // crash: a string with a zero byte in it

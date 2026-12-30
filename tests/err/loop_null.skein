@@ -1,0 +1,1 @@
+function main() { ?int $x = null; while ($x == null) { break; } echo $x + 1; } // error: found ?int

@@ -1,0 +1,1 @@
+function main() { ["q" => $a] = ["x" => 1]; } // crash: this key is not in the array

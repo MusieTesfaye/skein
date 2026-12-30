@@ -1,0 +1,16 @@
+usage:
+  skein run [flags] <file> [args]       compile and run
+  skein build [flags] <file> [-o out]   compile to a native program
+  skein lib [flags] <file> [-o out.so]  compile to a library for C, with a header next to it
+  skein test [flags] <files>            run the `test "..." { }` blocks in them
+  skein check <file>                    only look for mistakes
+  skein fmt [--check] <files>           set the indentation; `-` reads the input
+  skein new <directory>                 start a project
+  skein add <git url>                   put a package into packages/
+  skein c <file>                        print the C code that is generated
+  skein version
+
+flags:
+  --dev       compile faster, to a program that is slower
+  --symbols   keep the names of functions, for debuggers and profilers
+  --native    use all that the processor of this computer has: the program may not run on others

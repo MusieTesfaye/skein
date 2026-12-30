@@ -1,0 +1,3 @@
+interface Shape { function area(): float; function name(): string { return "?"; } }
+struct C implements Shape { int $x; private function area(): float { return 1.0; } } // error: so it cannot be private
+function main() {}

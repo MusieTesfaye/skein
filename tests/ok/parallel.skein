@@ -1,0 +1,33 @@
+// One job on all processors: results in their order, crashes, kills in the middle, and calls within calls.
+struct Dot { i32 $x; float $y; }
+struct Word { string $text; array<int> $at; }
+function slow_square(int $x): int { $s = 0; for ($i = 0; $i < 1000; $i++) { $s = ($s + $x * $i) % 1000003; } return $x * $x + $s * 0; }
+function fails(int $at) { parallel_map(range(0, 999), fn($x) => intdiv(1000, $x - $at)); }
+function fails_with_text(int $at) { parallel_map(range(0, 999), fn($x) => "n" . intdiv(1000, $x - $at)); }
+function endless(array<string> $l) { parallel_map($l, fn($s) => spin($s)); }
+function spin(string $s): string { $n = 0; while (true) { $n = ($n + strlen($s)) % 1000; if ($n < 0) { return $s; } } }
+function other(int $id, Pid<string> $to) { for ($i = 0; $i < 30; $i++) { $l = parallel_map(range(0, 99), fn($x) => "$x." . $x * $id); if ($l[99] != "99." . 99 * $id) { send($to, "wrong"); } } send($to, "ok"); }
+function fib(int $n): int { return $n < 2 ? $n : fib($n - 1) + fib($n - 2); }
+function main() receives string {
+    $by = 3; $list = range(0, 9999);
+    $r = parallel_map($list, fn($x) => slow_square($x) + $by); echo count($r), " ", $r == array_map(fn($x) => $x * $x + $by, $list) ? "same" : "other", " ", $r[9999], "\n";
+    array<int> $none = []; echo count(parallel_map($none, fn($x) => $x)), " ", parallel_map([5], fn($x) => $x + 1)[0], " ", cores() > 0 ? "cores" : "none", "\n";
+    $w = parallel_map(["a b", "c", "", "d e f"], fn($s) => new Word(strtoupper($s), array_map(fn($x) => strlen($x), explode(" ", $s)))); foreach ($w as $x) { echo $x->text, ":", implode(",", array_map(fn($n) => "$n", $x->at)), " "; } echo "\n";
+    $dots = parallel_map(range(0, 4999), fn($i): Dot { return new Dot($i, $i / 2); }); $sums = parallel_map($dots, fn($d) => $d->x + $d->y); echo array_sum($sums), " ", $dots[4999]->y, "\n";
+    $grid = parallel_map(range(1, 20), fn($i) => parallel_map(range(1, $i), fn($k) => $i * $k)); echo count($grid[19]), " ", $grid[19][19], " ", array_sum(array_map(array_sum(...), $grid)), "\n";
+    $maps = parallel_map(range(1, 200), fn($i): array<string, int> { return ["n" => $i, "m" => $i * 2]; }); echo $maps[199]["m"], " ", array_sum(parallel_map($maps, fn($m) => $m["n"])), "\n";
+    foreach ([0, 500, 999] as $at) { $p = spawn fails($at); monitor($p, "failed"); receive { $m => { echo $m, " "; } } $p = spawn fails_with_text($at); monitor($p, "failed"); receive { $m => { echo $m, " "; } } } echo "\n";
+    for ($i = 0; $i < 20; $i++) { $p = spawn endless(array_map(fn($x) => "text $x", range(0, 50))); monitor($p, "k"); sleep_ms($i % 5); kill($p); receive { $m => { echo $m; } } } echo "\n";
+    for ($i = 1; $i <= 20; $i++) { spawn other($i, self()); } for ($i = 0; $i < 20; $i++) { receive { $m => { echo $m; } } } echo "\n";
+    $fs = [fn(int $x) => $x + 1, fn(int $x) => $x * $by]; echo implode(",", array_map(fn($n) => "$n", parallel_map($fs, fn($f) => $f(5)))), "\n";
+}
+// out: 10000 same 99980004
+// out: 0 6 cores
+// out: A B:1,1 C:1 :0 D E F:1,1,1 
+// out: 18746250 2499.5
+// out: 20 400 23485
+// out: 400 20100
+// out: failed failed failed failed failed failed 
+// out: kkkkkkkkkkkkkkkkkkkk
+// out: okokokokokokokokokokokokokokokokokokokok
+// out: 6,15

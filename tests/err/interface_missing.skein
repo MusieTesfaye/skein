@@ -1,0 +1,3 @@
+interface Shape { function area(): float; function name(): string { return "?"; } }
+struct A implements Shape { int $x; } // error: `A` implements `Shape`, so it needs `function area(): float`
+function main() {}

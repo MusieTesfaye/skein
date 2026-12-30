@@ -1,0 +1,1 @@
+function f() {} function main() { Pid<void> $p = spawn f(); send($p, 1); } // error: 

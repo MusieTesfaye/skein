@@ -1,0 +1,1 @@
+function main() { echo "a" + "b"; } // error: strings are joined

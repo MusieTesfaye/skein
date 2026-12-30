@@ -1,0 +1,1 @@
+function main() { [$a, "x" => $b] = [1, 2]; } // error: either everything in here has a key, or nothing has

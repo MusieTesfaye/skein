@@ -1,0 +1,10 @@
+// Short-lived processes: start one, get its answer, 300,000 times, 100 at a time.
+function work(int $n, Pid<int> $to) { send($to, $n); }
+function main() receives int {
+    $sum = 0;
+    for ($i = 0; $i < 3000; $i++) {
+        for ($j = 0; $j < 100; $j++) { spawn work($j, self()); }
+        for ($j = 0; $j < 100; $j++) { $sum += receive { $n => $n }; }
+    }
+    echo $sum, "\n";
+}

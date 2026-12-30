@@ -1,0 +1,1 @@
+function main() { $x = 9223372036854775807; $x++; } // crash: overflow.skein:1: integer overflow

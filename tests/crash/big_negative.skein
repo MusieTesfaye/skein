@@ -1,0 +1,1 @@
+function main() { u64 $x = 1; $n = -1; echo $x + $n; } // crash: -1 does not fit in u64

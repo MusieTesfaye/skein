@@ -1,0 +1,63 @@
+// Small structs of numbers are kept as values, one after another in arrays. No program can tell, except by its speed.
+interface Area { function area(): float; }
+struct P { int $x; int $y; function sum(): int { return $this->x + $this->y; } function moved(int $by): self { return $this with { x: $this->x + $by }; } }
+struct Tiny { u8 $a; bool $b; }
+struct Square implements Area { float $side; function area(): float { return $this->side * $this->side; } }
+struct Named implements Area { string $name; Square $s; function area(): float { return $this->s->area(); } }
+struct Pair<A, B> { A $a; B $b; }
+struct Line { P $from; P $to; }
+struct Box { ?P $at; Tiny $t; }
+struct Node { int $v; ?Node $next; }
+struct Tree { array<P> $points; P $middle; }
+struct Edge { int $a; int $b; int $c; int $d; int $e; }
+enum Event { case Click(P $at, int $button); case Key(Tiny $t); case None; }
+const HOME = 7;
+function swap(P $p): P { $t = $p->x; $p->x = $p->y; $p->y = $t; return $p; }
+function total(array<Area> $all): float { return array_sum(array_map(fn($a) => $a->area(), $all)); }
+function worker(Pid<Event> $to, P $start) receives Event { receive { Click($p, $n) => { $p->x += $start->x; send($to, Event::Click($p, $n + 1)); } Key($t) => {} None => {} } }
+function find(array<P> $l, int $x): ?P { foreach ($l as $p) { if ($p->x == $x) { return $p; } } return null; }
+function half(P $p): Result<P, string> { if ($p->x % 2 != 0) { return Result::Err("odd"); } return Result::Ok(new P($p->x / 2 > 1.0 ? intdiv($p->x, 2) : 1, $p->y)); }
+function twice(P $p): Result<P, string> { $q = try half($p); return half($q); }
+function text(P $p): string { return "{$p->x}/{$p->y}"; }
+function main() receives Event {
+    $p = new P(1, 2); $q = $p; $q->x = 10; $q->y += 5; $q->x++;
+    echo text($p), " ", text($q), " ", text(swap($p)), " ", text($p), " ", $p->sum(), " ", text($p->moved(4)->moved(5)), " ", $p == new P(1, 2) ? "same" : "other", $p != $q ? " differ" : " equal", "\n";
+    $l = [$p, $q, new P(y: 8, x: 9)]; $copy = $l; $l[0]->x = 100; $l[1]->y -= 1; $l[] = $l[0]; $l[3]->y = 77;
+    foreach ($l as $i => $v) { $v->x += 1000; echo text($v), text($l[$i]), " "; } echo text($copy[0]), text($copy[1]), " ", count($l), "\n";
+    for ($i = 0; $i < count($l); $i++) { $l[$i]->x += $i; $l[$i]->y = $l[$i]->x * 2; $l[$i] = $l[$i]->moved(1); } echo implode(" ", array_map(text(...), $l)), "\n";
+    $g = [[new P(1, 1)], [new P(2, 2), new P(3, 3)]]; $h = $g; $g[1][0]->x = 50; for ($i = 0; $i < 2; $i++) { for ($k = 0; $k <= $i; $k++) { $g[$i][$k]->y += 7; echo text($g[$i][$k]), "|", text($h[$i][$k]), " "; } } echo "\n";
+    $m = ["a" => $p]; $m["b"] = $q; $m["a"]->x = 5; $m["a"]->y += 5; $o = $m; unset($o["a"]); echo text($m["a"]), " ", text($m["zz"] ?? new P(0, 0)), " ", isset($m["b"]) ? "set" : "not", isset($o["a"]) ? "set" : "not", " ", ($m["b"] ?? $p)->x, "\n";
+    $line = new Line($p, $q); $other = $line; $line->to->x = -1; $line->from = new P(6, 6); echo text($line->to), text($line->from), text($other->to), " ", $line == $other ? "same" : "other", "\n";
+    ?P $maybe = null; echo $maybe?->x ?? -5, " "; $maybe = $p; $maybe->x = 42; echo $maybe->x, $p->x, " "; $box = new Box(null, new Tiny(255, true)); $box->at = $maybe; $box->t->a -= 5; echo $box->at?->sum() ?? 0, " ", $box->t->a, $box->t->b ? "t" : "f", " ", $box == new Box(new P(42, 2), new Tiny(250, true)) ? "same" : "other", "\n";
+    echo text(find($l, 101) ?? $p), " ", find($l, -1) == null ? "none" : "one", " ", text(unwrap(twice(new P(8, 3)))), " ", is_ok(twice(new P(6, 3))) ? "ok" : "odd", "\n";
+    $pairs = [new Pair(1, 2.5), new Pair(a: 3, b: 4.5)]; $pairs[0]->b *= 2; $texts = new Pair("a", $p); $texts->b->x = 9; echo $pairs[0]->b + $pairs[1]->a, " ", $texts->a, $texts->b->x, " ", count([new Pair(true, false)]), "\n";
+    [$x, $y] = $p; [[$a, $b], $c] = new Pair($q, new P(3, 4)); echo $x, $y, " ", $a, $b, text($c), "\n";
+    echo total([new Square(3.0), new Named("n", new Square(2.0)), new Square(0.5)]), "\n";
+    $f = fn(int $n): P { $r = $p; $r->x += $n; return $r; }; echo text($f(5)), text($f(6)), text($p), "\n";
+    $s = sort_by([new P(3, 1), new P(1, 2), new P(2, 3), new P(1, 4)], fn($p) => $p->x); echo implode(" ", array_map(text(...), $s)), " ", text(usort($s, fn($a, $b) => $b->y - $a->y)[0]), " ", in_array(new P(2, 3), $s) ? "in" : "out", " ", array_search(new P(1, 4), $s) ?? -1, "\n";
+    $by = group_by($s, fn($p) => $p->x); echo count($by[1]), text($by[1][1]), "\n";
+    $n = new Node(1, new Node(2, null)); $n->next = new Node(3, $n); echo $n->next?->next?->next?->v ?? 0, "\n";
+    $t = new Tree([$p, $q], $p); $u = $t; $t->points[1]->x = 0; $t->middle->y = 0; $t->points[] = $t->middle; echo text($u->points[1]), text($t->points[1]), text($t->points[2]), text($u->middle), " ", $t == $u ? "same" : "other", "\n";
+    $e = [new Edge(1, 2, 3, 4, 5)]; $e2 = $e; $e[0]->e = 6; echo $e[0]->e, $e2[0]->e, "\n";
+    $pid = spawn worker(self(), new P(1000, 0)); send($pid, Event::Click($p, 1)); receive { Click($at, $k) => { echo text($at), " ", $k, "\n"; } Key($t) => {} None => {} }
+    array<Tiny> $big = []; for ($i = 0; $i < 1000; $i++) { $big[] = new Tiny($i & 255, $i % 3 == 0); } $k = 0; foreach ($big as $t) { if ($t->b) { $k += $t->a; } } echo $k, "\n";
+}
+// out: 1/2 11/7 2/1 1/2 3 10/2 same differ
+// out: 1100/2100/2 1011/611/6 1009/89/8 1100/77100/77 1/211/7 4
+// out: 101/200 13/24 12/22 104/206
+// out: 1/8|1/1 50/9|2/2 3/10|3/3 
+// out: 5/7 0/0 setnot 11
+// out: -1/76/611/7 other
+// out: -5 421 44 250t same
+// out: 101/200 none 2/3 odd
+// out: 8 a9 1
+// out: 12 1173/4
+// out: 13.25
+// out: 6/27/21/2
+// out: 1/2 1/4 2/3 3/1 1/4 in 1
+// out: 21/4
+// out: 2
+// out: 11/70/71/01/2 other
+// out: 65
+// out: 1001/2 2
+// out: 41649

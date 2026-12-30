@@ -1,0 +1,46 @@
+enum Job { case Do(int $n, Reply<int> $to); case Bad; }
+enum End { case Ended; }
+function worker(string $label) receives Job {
+    while (true) {
+        receive { Do($n, $to) => { if ($n < 0) { panic("$label cannot do $n"); } reply($to, $n * 2); } Bad => { panic("$label is bad"); } }
+    }
+}
+enum Reg { case Put(Pid<Job> $p); case Get(Reply<Pid<Job>> $to); }
+function registry() receives Reg {
+    ?Pid<Job> $now = null;
+    while (true) {
+        receive { Put($p) => { $now = $p; } Get($to) => { if ($now != null) { reply($to, $now); } } }
+    }
+}
+function start(Pid<Reg> $reg): Pid<void> {
+    $p = spawn worker("w");
+    send($reg, Reg::Put($p));
+    return $p;
+}
+function busy() { while (true) {} }
+function main() receives End {
+    $reg = spawn registry();
+    $sup = spawn supervisor([fn() => start($reg)], 2);
+    for ($i = 1; $i <= 3; $i++) {
+        ?int $v = null;
+        while ($v == null) {
+            $w = ask($reg, fn($to) => Reg::Get($to), 50);
+            if ($w != null) { $v = ask($w, fn($to) => Job::Do($i, $to), 50); }
+        }
+        echo $v ?? 0, "\n";
+        $w = ask($reg, fn($to) => Reg::Get($to));
+        if ($i == 3) { monitor($sup, End::Ended); }
+        if ($w != null) { send($w, Job::Bad); }
+    }
+    receive { Ended => { echo "gave up\n"; } }
+    // A process that never waits can be ended too.
+    $b = spawn busy();
+    monitor($b, End::Ended);
+    kill($b);
+    receive { Ended => { echo "ended\n"; } }
+}
+// out: 2
+// out: 4
+// out: 6
+// out: gave up
+// out: ended

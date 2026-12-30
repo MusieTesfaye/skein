@@ -1,0 +1,1 @@
+function main() { echo 1 << 64; } // crash: a shift has to be between 0 and 63

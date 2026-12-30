@@ -1,0 +1,15 @@
+interface Shape { function area(): float; function name(): string { return "?"; } }
+interface Ordered { function before(self $o): bool; }
+interface Guess { function x(): int { return $this->y; } } // error: `Guess` has no field `y`
+struct Num implements Ordered { int $n; function before(self $o): bool { return $this->n < $o->n; } }
+struct Two<T: Ordered> { T $a; }
+function needs<T: Shape>(T $s): float { return $s->area(); }
+function bad<T: Shape>(T $s): float { return $s->size(); } // error: T has no method `size()`
+function worse<T: Shape>(T $s): float { return $s->x; } // error: `T` has no field `x`
+function a() { needs(new Num(1)); } // error: Num does not implement `Shape`, which `needs()` needs for `T`
+function b() { new Two(3); } // error: int does not implement `Ordered`, which `Two` needs for `T`
+function c() { Shape $s = new Num(1); } // error: Num does not implement `Shape`
+function d(Shape $s) { echo $s->x; } // error: is an interface, of which only the methods can be used
+function e(Shape $s) { echo $s == $s; } // error: holds functions or interfaces, which cannot be compared
+function f() { new Shape(); } // error: `Shape` is an interface: make a struct that implements it
+function main() {}

@@ -1,0 +1,46 @@
+// Processes that end each other in every state they can be in. Nothing may get lost, hang or crash.
+enum M { case Ask(string $s, Reply<string> $to); case Done; case Fn(fn(string): string $f); }
+function echoer() receives M {
+    $f = fn(string $s) => $s;
+    while (true) { receive { Ask($s, $to) => { reply($to, $f($s)); } Fn($g) => { $f = $g; } Done => { return; } } }
+}
+function sleeper(Pid<M> $e) receives M {
+    link($e);
+    array<string> $keep = [];
+    while (true) {
+        $r = ask($e, fn($to) => M::Ask("text " . count($keep), $to), 3);
+        $keep[] = $r ?? "late";
+        if (count($keep) % 7 == 0) { sleep_ms(1); }
+    }
+}
+function spinner() { $x = 0; while (true) { $x = ($x + 1) % 1000; } }
+function deep(int $n): int { if ($n == 0) { sleep_ms(2); return 0; } return deep($n - 1) + 1; }
+function diver() { while (true) { deep(3000); } }
+function flood(Pid<M> $to) { while (true) { send($to, M::Fn(fn($s) => $s . "!")); } }
+function sink() receives M max 5 { while (true) { receive { Ask($s, $to) => {} Done => {} Fn($f) => { sleep_ms(1); } } } }
+function round(int $seed) receives M {
+    array<Pid<void>> $all = [];
+    for ($i = 0; $i < 12; $i++) {
+        $e = spawn echoer();
+        $s = spawn sink();
+        $all[] = $e;
+        $all[] = $s;
+        $all[] = spawn sleeper($e);
+        $all[] = spawn flood($s);
+    }
+    $all[] = spawn spinner();
+    $all[] = spawn diver();
+    foreach ($all as $p) { monitor($p, M::Done); }
+    sleep_ms($seed % 4);
+    for ($i = 0; $i < count($all); $i++) { kill($all[($i * 7 + $seed) % count($all)]); if ($i % 9 == 0) { sleep_ms(1); } }
+    for ($i = 0; $i < count($all); $i++) { receive { Done => {} Ask($s, $to) => {} Fn($f) => {} } }
+}
+enum End { case Over; }
+function main() receives End {
+    for ($r = 0; $r < 12; $r++) {
+        for ($k = 0; $k < 3; $k++) { monitor(spawn round($r * 3 + $k), End::Over); }
+        for ($k = 0; $k < 3; $k++) { receive { Over => {} } }
+    }
+    echo "all gone\n";
+}
+// out: all gone

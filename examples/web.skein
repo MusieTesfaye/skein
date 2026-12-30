@@ -1,0 +1,47 @@
+// A small web server that counts visits. Try it with `skein run examples/web.skein 8080`, and then open
+// http://localhost:8080/ in a browser.
+import "std:http";
+
+enum Visit { case Count(Reply<int> $to); }
+
+function visits() receives Visit {
+    $n = 0;
+    while (true) {
+        receive { Count($to) => { $n++; reply($to, $n); } }
+    }
+}
+
+function answer(Request $r, Pid<Visit> $visits): Response {
+    return match ($r->path) {
+        "/" => http_html("<h1>Hello</h1><p>Visit " . (ask($visits, fn($to) => Visit::Count($to)) ?? 0) . "</p>"),
+        "/echo" => http_text($r->method . " " . $r->query . " " . $r->body),
+        "/crash" => panic("this only ends one connection"),
+        default => http_text("There is nothing here.\n", 404),
+    };
+}
+
+function main(System $sys) {
+    $counter = spawn visits();
+    $port = parse_int(array_first($sys->args) ?? "") ?? 0;
+    $server = unwrap($sys->net()->listen("127.0.0.1", $port), "cannot listen on port $port");
+    if ($port != 0) {
+        echo "http://localhost:$port/\n";
+        http_serve($server, fn($r) => answer($r, $counter));
+        return;
+    }
+    // Without a port it asks itself something, and ends.
+    spawn serve($server, $counter);
+    $only = $sys->net()->only(["127.0.0.1:" . $server->port()]);
+    foreach (["/", "/", "/echo?a=1", "/nothing"] as $path) {
+        $r = unwrap(http_request($only, "POST", "http://127.0.0.1:" . $server->port() . $path, "hi"));
+        echo $r->status, " ", trim($r->body), "\n";
+    }
+}
+function serve(Server $server, Pid<Visit> $counter) {
+    $server->take();
+    http_serve($server, fn($r) => answer($r, $counter));
+}
+// out: 200 <h1>Hello</h1><p>Visit 1</p>
+// out: 200 <h1>Hello</h1><p>Visit 2</p>
+// out: 200 POST a=1 hi
+// out: 404 There is nothing here.

@@ -1,0 +1,1 @@
+function f(int $n): int { return f($n + 1) + 1; } function main() { echo f(0); } // crash: too much recursion

@@ -1,0 +1,1 @@
+function g(): ?int { return 1; } function main() { $x = try g(); } // error: needs a function that returns one too

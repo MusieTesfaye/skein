@@ -1,0 +1,5 @@
+// Makes trees of 65,535 nodes and counts them, 200 times.
+enum Tree { case Leaf; case Node(Tree $l, Tree $r); }
+function make(int $d): Tree { return $d == 0 ? Tree::Leaf : Tree::Node(make($d - 1), make($d - 1)); }
+function check(Tree $t): int { return match ($t) { Leaf => 1, Node($l, $r) => check($l) + check($r) + 1 }; }
+function main() { $n = 0; for ($i = 0; $i < 200; $i++) { $n += check(make(15)); } echo $n, "\n"; }

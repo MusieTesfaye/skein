@@ -1,0 +1,2 @@
+import "clib/clib.skein"; // error: the package `clib` uses C
+function main() { Clib\abs(1); }

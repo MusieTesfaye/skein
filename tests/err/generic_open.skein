@@ -1,0 +1,1 @@
+function none<T>(): ?T { return null; } function main() { $x = none(); } // error: cannot tell what `T` is here

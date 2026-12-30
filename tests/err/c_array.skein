@@ -1,0 +1,2 @@
+extern "c" { function f(array<int> $x); } // error: `array` cannot be given to C
+function main() {}

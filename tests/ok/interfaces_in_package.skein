@@ -1,0 +1,13 @@
+import "shapes/shapes.skein";
+use Shapes\Shape;
+struct Sq implements Shape { private int $s; function area(): int { return $this->s * $this->s; } function grow(): self { return new self($this->s + 1); } }
+struct Node implements Shape { array<Shape> $kids; function area(): int { $n = 0; foreach ($this->kids as $k) { $n += $k->area(); } return $n; } }
+function pick(bool $b): Shape { return $b ? new Sq(2) : new Node([new Sq(1), new Sq(5)->grow()]); }
+function make(): fn(int): Shape { return fn($n) => new Sq($n); }
+function main() {
+  echo Shapes\sum([new Sq(2), new Sq(3)]), " ", pick(true)->twice(), " ", pick(false)->twice(), " ", make()(4)->area(), "\n";
+  $n = new Node([]); for ($i = 0; $i < 3; $i++) { $n->kids[] = new Node([new Sq($i), pick(false)]); }
+  $m = $n; $m->kids[0] = new Sq(100); echo $n->area(), " ", $m->area(), "\n";
+}
+// out: 26 8 74 16
+// out: 116 10079

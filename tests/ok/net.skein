@@ -1,0 +1,82 @@
+import "std:http";
+enum Up { case Port(int $n); case Read(string $s); }
+function say<T>(Result<T, string> $r): string { return match ($r) { Ok($v) => "ok", Err($e) => $e }; }
+function server(Net $net, Pid<Up> $main) {
+    $s = unwrap($net->listen("127.0.0.1", 0));
+    send($main, Up::Port($s->port()));
+    http_serve($s, fn($r) => http_text("$r->method $r->path [$r->body]"), new HttpLimits(head: 200, body: 10, timeout_ms: 300));
+}
+// Sends the parts one by one, and gives back the first line and the body.
+function raw(Net $net, int $port, array<string> $parts): string {
+    $s = unwrap($net->connect("127.0.0.1", $port));
+    foreach ($parts as $p) { $s->write($p); sleep_ms(5); }
+    $all = "";
+    while (true) {
+        $d = value_or($s->read(), "");
+        if ($d == "") { break; }
+        $all .= $d;
+    }
+    $s->close();
+    $lines = explode("\r\n", $all);
+    return $lines[0] . " | " . trim(array_last($lines) ?? "");
+}
+function reader(Socket $s, Pid<Up> $main) {
+    $s->take();
+    send($main, Up::Read(match ($s->read()) { Ok($d) => $d, Err($e) => $e }));
+}
+function main(System $sys) receives Up {
+    $net = $sys->net();
+    spawn server($net, self());
+    $port = receive { Port($n) => $n, Read($s) => 0 };
+    $end = "Host: x\r\nConnection: close\r\n\r\n";
+    foreach ([
+        ["GET /a HTTP/1.1\r\n$end"], ["PO", "ST /b HTTP/1.1\r\nContent-Length: 3\r", "\n$end", "a", "bc"],
+        ["GET / HTTP/1.1\r\n\r\n"], ["POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n$end"],
+        ["POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n$end"], ["POST / HTTP/1.1\r\nContent-Length: 11\r\n$end"],
+        ["GET / HTTP/1.1\r\nX: " . str_repeat("a", 300)], ["GET / HTTP/1.1\r\nA b: 1\r\n$end"], ["nonsense\r\n\r\n"], ["GET / HT"],
+    ] as $parts) { echo raw($net, $port, $parts), "\n"; }
+    // Permissions.
+    $only = $net->only(["127.0.0.1:$port"]);
+    echo say($only->connect("127.0.0.1", $port)), ", ", say($only->connect("127.0.0.1", 1)), ", ", say($only->only(["a:1"])->connect("a", 1)), ", ", say($only->listen("", 0)), "\n";
+    // Between two processes: timeouts, giving a socket away, and what happens to it after that.
+    $l = unwrap($net->listen("127.0.0.1", 0));
+    echo say($l->accept(20)), "\n";
+    $a = unwrap($net->connect("127.0.0.1", $l->port()));
+    $b = unwrap($l->accept());
+    echo say($b->read(10, 20)), "\n";
+    spawn reader($b, self());
+    sleep_ms(20);
+    echo say($b->read(10, 20)), "\n";
+    $a->write("hello");
+    receive { Port($n) => {} Read($s) => { echo $s, "\n"; } }
+    // Its owner has ended, so it is closed.
+    echo value_or($a->read(), "?") == "", ", ", say($b->write("x")), "\n";
+    $big = str_repeat("0123456789", 300000);
+    $c = unwrap($net->connect("127.0.0.1", $l->port()));
+    $d = unwrap($l->accept());
+    spawn writer($c, $big);
+    $got = "";
+    while (strlen($got) < strlen($big)) { $got .= unwrap($d->read()); }
+    echo $got == $big, "\n";
+    $l->close();
+    echo say($l->accept()), "\n";
+}
+function writer(Socket $c, string $big) { $c->take(); unwrap($c->write($big)); sleep_ms(200); }
+// out: HTTP/1.1 200 OK | GET /a []
+// out: HTTP/1.1 200 OK | POST /b [abc]
+// out: HTTP/1.1 400 Bad Request | Bad Request
+// out: HTTP/1.1 400 Bad Request | Bad Request
+// out: HTTP/1.1 501 Not Implemented | Not Implemented
+// out: HTTP/1.1 413 Content Too Large | Content Too Large
+// out: HTTP/1.1 431 Request Header Fields Too Large | Request Header Fields Too Large
+// out: HTTP/1.1 400 Bad Request | Bad Request
+// out: HTTP/1.1 400 Bad Request | Bad Request
+// out:  | 
+// out: ok, this permission is not for 127.0.0.1:1, this permission is not for a:1, this permission is not for listening
+// out: Connection timed out
+// out: Connection timed out
+// out: another process is waiting for this socket
+// out: hello
+// out: true, the socket is closed
+// out: true
+// out: the socket is closed

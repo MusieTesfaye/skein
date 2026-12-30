@@ -1,0 +1,3 @@
+// Multiplies matrices of 300 by 300, 5 times.
+function mul(array<array<float>> $a, array<array<float>> $b, int $n): array<array<float>> { array<array<float>> $c = []; for ($i = 0; $i < $n; $i++) { array<float> $r = []; for ($j = 0; $j < $n; $j++) { $s = 0.0; for ($k = 0; $k < $n; $k++) { $s += $a[$i][$k] * $b[$k][$j]; } $r[] = $s; } $c[] = $r; } return $c; }
+function main() { $n = 300; $a = array_map(fn($i) => array_map(fn($j) => floatval($i * $j % 7), range(0, 299)), range(0, 299)); $c = $a; for ($t = 0; $t < 5; $t++) { $c = mul($a, $a, $n); } echo $c[17][33], "\n"; }

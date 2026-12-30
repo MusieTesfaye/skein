@@ -1,0 +1,41 @@
+import "geo/geo.skein";
+
+use Geo\{Point as Spot, Shape, Inner\mid};
+use Geo\Inner;
+use function Geo\area;
+
+enum T { case A; case B; }
+struct Point { string $name; }
+struct Named { Spot $at; private int $id; private function hidden(): int { return $this->id; } }
+
+function trim(string $s): string { return "mine"; }
+function scaled(int $x): int { return $x; }
+function second(array<Geo\Point> $list): ?Geo\Point { return count($list) > 1 ? $list[1] : null; }
+function main() {
+    $p = new Point("program");
+    $a = new Spot(1, 2);
+    $b = $a->add(new Geo\Point(x: 3, y: 4));
+    echo $p->name, " ", $b->x, ",", $b->y, " ", mid($a, $b)->x, " ", Inner\mid($a, $b)->y, "\n";
+    echo area(Shape::Circle($a, 3)), " ", Geo\area(Geo\Shape::Dot($b)), " ", scaled(5), " ", \scaled(6), " ", Geo\ORIGIN, "\n";
+    $s = Geo\stack([T::A])->push(T::B);
+    echo $s->size(), " ", $s->top() == T::B, " ", $s == Geo\stack([T::A, T::B]), "\n";
+    echo trim(" x "), " ", Geo\clean(" x "), " ", Geo\use_count(), " ", Geo\kind(0), " ", Geo\kind(2), "\n";
+    Geo\Shape $c = Shape::Circle($a, 1);
+    echo match ($c) { Geo\Shape::Circle($p, $r) => $p->x + $r, Dot(_) => 0 }, " ", match (0) { Geo\ORIGIN => "origin", default => "?" }, "\n";
+    $n = new Named(at: $a, id: 9);
+    echo $n->hidden(), " ", $n->id, " ", new Inner\Box($a)->p->x, " ", array_map(Geo\kind(...), [0, 1])[1], "\n";
+    $far = second([$a, $b]);
+    if ($far != null) { echo "{$far->x} {$a->add($a)->y}\n"; }
+    $pid = spawn Geo\echo_twice();
+    send($pid, 21);
+    sleep_ms(50);
+    echo "\n";
+}
+// out: program 4,6 2 4
+// out: 18 0 5 6 0
+// out: 2 true true
+// out: mine x|&lt; 17 zero two
+// out: 2 origin
+// out: 9 9 1 other
+// out: 4 4
+// out: 42

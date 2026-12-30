@@ -1,0 +1,21 @@
+
+static arr_string *rt_explode(Proc *p, int line, Str *sep, Str *s) {
+  if (!sep->len) PANIC(p, line, "explode() needs a separator");
+  arr_string *a = arr_string_new(p, 0);
+  char *d = s->d, *end = s->d + s->len, *at;
+  while ((at = rt_find(p, d, end - d, sep))) { arr_string_push(p, a, rt_str_of(p, d, at - d)); d = at + sep->len; }
+  arr_string_push(p, a, rt_str_of(p, d, end - d));
+  return a;
+}
+static Str *rt_implode(Proc *p, Str *sep, arr_string *a) {
+  int64_t len = a->len ? sep->len * (a->len - 1) : 0;
+  for (int64_t i = 0; i < a->len; i++) len += a->d[i]->len;
+  Str *r = rt_str(p, len);
+  char *d = r->d;
+  for (int64_t i = 0; i < a->len; i++) {
+    if (i) { memcpy(d, sep->d, sep->len); d += sep->len; }
+    memcpy(d, a->d[i]->d, a->d[i]->len);
+    d += a->d[i]->len;
+  }
+  return r;
+}

@@ -1,0 +1,1 @@
+function f(int $x): int { if ($x > 0) { return 1; } } function main() {} // error: can reach its end without returning

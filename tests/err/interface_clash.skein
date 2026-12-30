@@ -1,0 +1,4 @@
+interface Shape { function area(): float; function name(): string { return "?"; } }
+interface P { function name(): int; }
+interface R extends Shape, P {} // error: in `R` this is `function name(): string`
+function main() {}

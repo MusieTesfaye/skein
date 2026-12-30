@@ -1,0 +1,7 @@
+struct Cons { int $x; ?Cons $next; }
+function main() receives Cons {
+    $l = new Cons(0, null);
+    for ($i = 1; $i < 1000000; $i++) { $l = new Cons($i, $l); }
+    send(self(), $l);
+    receive { $c => { echo $c->x; } }
+} // crash: too much recursion

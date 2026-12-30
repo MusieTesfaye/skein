@@ -1,0 +1,50 @@
+// array_map() and array_filter() around each other are one loop. The results are those of one step after another.
+struct Point { int $x; float $y; }
+struct Wide { int $a; int $b; int $c; int $d; int $e; int $f; int $g; int $h; }
+function twice(int $x): int { return $x * 2; }
+function odd(int $x): bool { return $x % 2 == 1; }
+function same(string $what, bool $yes) { echo $what, $yes ? " same\n" : " OTHER\n"; }
+function main() {
+    $list = range(1, 1000); $k = 3;
+    $slow = array_map(twice(...), array_filter($list, odd(...)));
+    same("list", array_map(fn($x) => $x * 2, array_filter($list, fn($x) => $x % 2 == 1)) == $slow);
+    same("sum", array_sum(array_map(fn($x) => $x * 2 + $k, array_filter($list, fn($x) => $x % 2 == 1))) == array_sum($slow) + $k * 500);
+    same("count", count(array_filter($list, fn($x) => $x % 7 == 0)) == 142);
+    same("any", array_any(array_map(fn($x) => $x * $x, $list), fn($x) => $x == 81) && !array_any(array_map(fn($x) => $x * $x, $list), fn($x) => $x == 80));
+    same("all", array_all(array_filter($list, fn($x) => $x > 10), fn($x) => $x > 10) && !array_all(range(1, 5), fn($x) => $x < 5));
+    same("range", array_sum(array_map(fn($x) => $x * 0.5, range(1, 4))) == 5.0 && array_sum(range(5, 1)) == 0);
+    $points = array_map(fn($i) => new Point($i, $i * 0.5), array_filter(range(1, 9), fn($i) => $i > 6));
+    same("structs", count($points) == 3 && $points[2]->y == 4.5 && array_sum(array_map(fn($p) => $p->x, $points)) + 0 == 24);
+    $words = array_map(fn($p) => [$p->x], array_filter($points, fn($p) => $p->x != 8)); same("arrays", count($words) == 2 && $words[1][0] == 9);
+    array<u8> $small = [250, 251]; $more = array_map(fn($x) => $x +% 10, array_filter($small, fn($x) => $x > 250)); same("small", $more[0] == 5);
+    $x = 100; $n = 0; foreach (range(1, 5) as $i) { if ($i == 3) { continue; } $n += $i; } same("count up", $n == 12 && $x == 100);
+    $n = 0; foreach (range(1, 5) as $i) { $i = $i * 10; $n += $i; } same("change", $n == 150);
+    $n = 0; foreach (range(3, 1) as $i) { $n++; } same("empty", $n == 0);
+    $wide = [new Wide(1, 2, 3, 4, 5, 6, 7, 8)]; $copy = $wide; $copy[0]->h = 9; for ($i = 0; $i < 9; $i++) { $wide[] = $wide[$i] with { a: $i }; }
+    same("wide", $wide[0]->h == 8 && $copy[0]->h == 9 && $wide[9]->a == 8 && $wide[9]->g == 7);
+    same("parallel", parallel_map(range(-5, 2000), fn($i) => $i * $k) == array_map(fn($i) => $i * $k, range(-5, 2000)) && count(parallel_range(3, 2, fn($i) => "$i")) == 0);
+    $s = "The Quick, brown fox 42."; $up = 0; $digits = 0; $spaces = 0; $last = $s[0];
+    for ($i = 0; $i < strlen($s); $i++) { $c = $s[$i]; if ($c >= "A" && $c <= "Z") { $up++; } if ("0" <= $c && $c <= "9") { $digits++; } if ($s[$i] == " ") { $spaces++; $c = "space"; } $last = $c; if ($last == "space" && $c != "x") { $n++; } }
+    same("characters", $up == 2 && $digits == 2 && $spaces == 4 && $last == "." && $n == 4 && $s[-1] == ".");
+    $seed = 12345; array<int> $big = []; for ($i = 0; $i < 300000; $i++) { $seed = ($seed * 1103515245 + 12345) & 2147483647; $big[] = $i % 3 == 0 ? $seed % 100 : ($i % 2 == 0 ? -$seed * 65536 : $seed); }
+    $sorted = sort($big); $fine = true; for ($i = 1; $i < count($sorted); $i++) { if ($sorted[$i - 1] > $sorted[$i]) { $fine = false; } }
+    $x = 0; $y = 0; foreach ($big as $v) { $x = $x ^ $v; } foreach ($sorted as $v) { $y = $y ^ $v; } same("sorted", $fine && $x == $y && count($sorted) == 300000);
+    $floats = sort(array_map(fn($v) => $v / 7, $big)); $fine = true; for ($i = 1; $i < count($floats); $i++) { if ($floats[$i - 1] > $floats[$i]) { $fine = false; } } same("floats", $fine);
+}
+// out: list same
+// out: sum same
+// out: count same
+// out: any same
+// out: all same
+// out: range same
+// out: structs same
+// out: arrays same
+// out: small same
+// out: count up same
+// out: change same
+// out: empty same
+// out: wide same
+// out: parallel same
+// out: characters same
+// out: sorted same
+// out: floats same

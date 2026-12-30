@@ -1,0 +1,1 @@
+function f(?int &$a) { $a = null; } function main() { ?int $x = 1; $y = $x + 1; f(&$x); echo $x + 1, $y; } // error: `+` needs numbers, found ?int and int

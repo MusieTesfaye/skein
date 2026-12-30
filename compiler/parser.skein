@@ -1,0 +1,1275 @@
+// Turns tokens into a syntax tree.
+import "ast.skein";
+
+// Deeper nesting than this is refused, so that a hostile file cannot overflow the compiler's stack.
+const MAX_DEPTH = 200;
+
+struct Parser {
+    string $src;
+    array<Token> $toks;
+    int $i;
+    int $depth;
+    // Whether there was any `&$x`.
+    bool $muts;
+
+    function peek(): Tok { return $this->toks[$this->i]->tok; }
+    function peek_at(int $n): Tok { return $this->toks[min($this->i + $n, count($this->toks) - 1)]->tok; }
+    function pos(): int { return $this->toks[$this->i]->pos; }
+    function is(string $s): bool { return match ($this->toks[$this->i]->tok) { Sym($t) => $t == $s, default => false }; }
+    function then(string $s): bool { return match ($this->peek_at(1)) { Sym($t) => $t == $s, default => false }; }
+    function is_word(string $s): bool { return match ($this->toks[$this->i]->tok) { Id($t) => $t == $s, default => false }; }
+    function is_id(): bool { return match ($this->peek()) { Id($t) => true, default => false }; }
+    function is_var(): bool { return match ($this->peek()) { Var($t) => true, default => false }; }
+    function ended(): bool { return match ($this->peek()) { Eof => true, default => false }; }
+    function found(): string {
+        return match ($this->peek()) {
+            Eof => "the end of the file",
+            Sym($s) => "`$s`",
+            Id($s) => "`$s`",
+            Var($s) => "`\$$s`",
+            Str($p) => "a string",
+            default => "a number",
+        };
+    }
+}
+function sym(Parser &$p, string $s): bool {
+    if (!$p->is($s)) { return false; }
+    $p->i++;
+    return true;
+}
+function word(Parser &$p, string $s): bool {
+    if (!$p->is_word($s)) { return false; }
+    $p->i++;
+    return true;
+}
+function need(Parser &$p, string $s): Result<bool, Error> {
+    if (sym(&$p, $s)) { return Result::Ok(true); }
+    // A missing `;` is best reported where it belongs, at the end of the line before.
+    if ($s == ";") { return fail($p->i > 0 ? $p->toks[$p->i - 1]->pos : $p->pos(), "expected `;` after this"); }
+    return fail($p->pos(), "expected `$s`, found " . $p->found());
+}
+function deeper(Parser &$p): Result<bool, Error> {
+    if ($p->depth >= MAX_DEPTH) { return fail($p->pos(), "this code is nested too deeply"); }
+    $p->depth++;
+    return Result::Ok(true);
+}
+// After an item of a list: whether another can come. A comma after the last one is allowed.
+function more(Parser &$p, string $close): Result<bool, Error> {
+    if (sym(&$p, ",")) { return Result::Ok(!sym(&$p, $close)); }
+    try need(&$p, $close);
+    return Result::Ok(false);
+}
+
+// `Circle` of `Geo\Circle`.
+function last(string $name): string {
+    $i = strlen($name) - 1;
+    while ($i >= 0 && ord($name, $i) != 92) { $i--; }
+    return substr($name, $i + 1, strlen($name));
+}
+// Whether the last part of a name starts with a capital letter, as those of types, cases and constants do.
+function capital(string $name): bool { return is_upper(ord(last($name), 0)); }
+function is_ascii(string $s): bool {
+    for ($i = 0; $i < strlen($s); $i++) { if (ord($s, $i) > 127) { return false; } }
+    return true;
+}
+function in_name(int $c): bool { return ident_start($c) || is_digit($c); }
+// Whether a value is the same everywhere, so that it can be a constant or a default.
+function plain_expr(Expr $e): bool {
+    array<Node> $all = [];
+    visit($e, &$all);
+    return !array_any($all, fn($n) => match ($n) { Var($x) => true, default => false });
+}
+
+// Reads the file that is at `$start` to `$end` of the source, and adds it to the program. Gives whether `&$x` is in it.
+function parse(string $src, int $start, int $end, Program &$out): Result<bool, Error> {
+    $toks = try lex($src, $start, $end);
+    $p = new Parser($src, $toks, 0, 0, false);
+    $unit = new Unit($start, "", 0, [], "");
+    if (word(&$p, "namespace")) {
+        $unit->ns_pos = $p->pos();
+        $ns = try path(&$p, "the name of the namespace");
+        if (str_starts_with($ns, "\\")) { return fail($unit->ns_pos, "write the name of the namespace without `\\` in front"); }
+        if ($p->is("{")) { return fail($p->pos(), "a namespace has no `{ }`: write `namespace Name;`, which counts for the whole file"); }
+        $unit->ns = $ns;
+        try need(&$p, ";");
+    }
+    while (!$p->ended()) {
+        $pos = $p->pos();
+        $private = try private_word(&$p);
+        if (word(&$p, "function")) {
+            $f = try func(&$p, $pos, false);
+            $out->funcs[] = $f with { private: $private };
+        } elseif (word(&$p, "export")) {
+            if (!word(&$p, "function")) { return fail($p->pos(), "expected `function`: only a function can be called from C"); }
+            $f = try func(&$p, $pos, false);
+            $out->funcs[] = $f with { private: $private, export: true };
+        } elseif (word(&$p, "struct")) {
+            $s = try structure(&$p, $pos, false);
+            $out->structs[] = $s with { private: $private };
+        } elseif (word(&$p, "sealed")) {
+            word(&$p, "struct");
+            $s = try structure(&$p, $pos, true);
+            $out->structs[] = $s with { private: $private };
+        } elseif (word(&$p, "const")) {
+            $name = try ident(&$p, "a name");
+            try need(&$p, "=");
+            $value = try expr(&$p);
+            try need(&$p, ";");
+            if (!plain_expr($value)) { return fail($pos, "a constant cannot use variables"); }
+            $out->consts[] = new Const($name, $private, $value, $pos);
+        } elseif (word(&$p, "enum")) {
+            $e = try enumeration(&$p, $pos);
+            $out->enums[] = $e with { private: $private };
+        } elseif (word(&$p, "interface")) {
+            $i = try interface_(&$p, $pos);
+            $out->interfaces[] = $i with { private: $private };
+        } elseif (word(&$p, "class")) {
+            return fail($pos, "there are no classes: use `struct`, which can have methods and is copied like an array");
+        } elseif ($private) {
+            return fail($p->pos(), "expected `function`, `struct`, `enum`, `interface` or `const` after `private`");
+        } elseif (word(&$p, "import")) {
+            if (!is_string($p->peek())) { return fail($p->pos(), "expected the name of a file in quotes"); }
+            $name = plain_string($p->peek());
+            if ($name == null) { return fail($p->pos(), "expected the name of a file"); }
+            $p->i++;
+            $c = word(&$p, "with");
+            if ($c && !word(&$p, "extern")) { return fail($p->pos(), "expected `extern`, which allows a package to use C"); }
+            try need(&$p, ";");
+            $out->imports[] = new Import($name, $pos, $c);
+        } elseif (word(&$p, "extern")) {
+            try externs(&$p, $pos, &$out);
+        } elseif (word(&$p, "use")) {
+            try uses(&$p, &$unit);
+        } elseif ($p->is_word("test") && is_string($p->peek_at(1))) {
+            $p->i++;
+            $what = plain_string($p->peek());
+            if ($what == null) { return fail($p->pos(), "write what this tests in plain text"); }
+            $p->i++;
+            $name = "test__$pos";
+            $body = try block(&$p);
+            $out->tests[] = new Test($what, $name, $pos);
+            $out->funcs[] = new Func($name, false, [], [], [], [], Ty::Void, null, null, false, false, $body, null, false, $pos);
+        } elseif ($p->is_word("namespace")) {
+            return fail($pos, "`namespace` has to be the first thing in a file, and there can only be one");
+        } else {
+            return fail($pos, "expected `function`, `struct`, `enum`, `interface`, `const`, `use`, `import`, `extern`, `export` or `test` (code goes inside `function main()`)");
+        }
+    }
+    $out->units[] = $unit;
+    return Result::Ok($p->muts);
+}
+function is_string(Tok $t): bool { return match ($t) { Str($p) => true, default => false }; }
+// The text of a string that has nothing but text in it, and some of that.
+function plain_string(Tok $t): ?string {
+    match ($t) {
+        Str($p) => {
+            if (count($p) != 1) { return null; }
+            return match ($p[0]) { Lit($s) => $s, default => null };
+        }
+        default => return null,
+    }
+}
+
+// A name that is given to something, or that belongs to a value.
+function ident(Parser &$p, string $what): Result<string, Error> {
+    $pos = $p->pos();
+    $name = try path(&$p, $what);
+    if (str_contains($name, "\\")) { return fail($pos, "expected $what, without a namespace"); }
+    return Result::Ok($name);
+}
+// The name of a declaration, which can have its namespace in front.
+function path(Parser &$p, string $what): Result<string, Error> {
+    match ($p->peek()) {
+        Id($s) => { $p->i++; return Result::Ok($s); }
+        default => return fail($p->pos(), "expected $what, found " . $p->found()),
+    }
+}
+function private_word(Parser &$p): Result<bool, Error> {
+    if ($p->is_word("public")) { return fail($p->pos(), "leave out `public`: everything is, unless it is `private`"); }
+    if ($p->is_word("protected")) { return fail($p->pos(), "there is no `protected`: use `private`, which the whole namespace can use"); }
+    return Result::Ok(word(&$p, "private"));
+}
+struct Modifiers { bool $private; bool $fixed; }
+// `private` and `static`, in any order.
+function modifiers(Parser &$p): Result<Modifiers, Error> {
+    $private = try private_word(&$p);
+    $fixed = word(&$p, "static");
+    if ($fixed && $p->is_word("function") && match ($p->peek_at(1)) { Id($n) => capital($n), default => false }) {
+        return fail($p->pos(), "the name of a static method starts with a small letter: `Type::Name` is a case of an enum");
+    }
+    if (!$private && $fixed) { $private = try private_word(&$p); }
+    return Result::Ok(new Modifiers($private, $fixed));
+}
+// What comes after `use`: `Geo\Circle;`, `Geo\Circle as Round;` or `Geo\{Circle, area as size};`.
+function uses(Parser &$p, Unit &$unit): Result<bool, Error> {
+    if (!word(&$p, "function")) { word(&$p, "const"); } // as in PHP, but there is no need for it
+    $pos = $p->pos();
+    $path = try path(&$p, "the name of something in a namespace");
+    if (sym(&$p, "\\")) {
+        try need(&$p, "{");
+        $go = !sym(&$p, "}");
+        while ($go) {
+            $u = try used(&$p);
+            $unit->uses[] = $u with { path: "$path\\{$u->path}" };
+            $go = try more(&$p, "}");
+        }
+    } else {
+        $p->i--;
+        $one = try used(&$p);
+        if (!str_contains(ltrim($path, "\\"), "\\") && $one->name == last($path)) {
+            return fail($pos, "this has no namespace in front, so `use` would change nothing");
+        }
+        $unit->uses[] = $one;
+    }
+    return need(&$p, ";");
+}
+function used(Parser &$p): Result<Use, Error> {
+    $pos = $p->pos();
+    $path = try path(&$p, "a name");
+    $name = last($path);
+    if (word(&$p, "as")) { $name = try ident(&$p, "another name for it"); }
+    return Result::Ok(new Use($path, $name, $pos));
+}
+function variable(Parser &$p): Result<string, Error> {
+    match ($p->peek()) {
+        Var($s) => { $p->i++; return Result::Ok($s); }
+        default => return fail($p->pos(), "expected a variable, found " . $p->found()),
+    }
+}
+
+// ---- Types ----
+
+function type_(Parser &$p): Result<Ty, Error> {
+    try deeper(&$p);
+    $r = type_in(&$p);
+    $p->depth--;
+    return $r;
+}
+function type_in(Parser &$p): Result<Ty, Error> {
+    $pos = $p->pos();
+    if (sym(&$p, "?")) {
+        $t = try type_(&$p);
+        match ($t) {
+            Void => return fail($pos, "this type cannot be nullable"),
+            Never => return fail($pos, "this type cannot be nullable"),
+            Opt($x) => return Result::Ok($t),
+            default => return Result::Ok(Ty::Opt($t)),
+        }
+    }
+    $name = try path(&$p, "a type");
+    $known = match ($name) {
+        "int" => Ty::Int,
+        "float" => Ty::Float,
+        "u8" => Ty::Num(8, false),
+        "u16" => Ty::Num(16, false),
+        "u32" => Ty::Num(32, false),
+        "u64" => Ty::Num(64, false),
+        "i8" => Ty::Num(8, true),
+        "i16" => Ty::Num(16, true),
+        "i32" => Ty::Num(32, true),
+        "i64" => Ty::Int,
+        "f32" => Ty::F32,
+        "f64" => Ty::Float,
+        "bool" => Ty::Bool,
+        "string" => Ty::Str,
+        "void" => Ty::Void,
+        "never" => Ty::Never,
+        default => Ty::Null,
+    };
+    if ($known != Ty::Null) { return Result::Ok($known); }
+    if ($name == "array") {
+        if (!sym(&$p, "<")) { return fail($pos, "say what the array holds: `array<int>`, or `array<string, int>` with keys"); }
+        $a = try value_type(&$p);
+        $t = Ty::Arr($a);
+        if (sym(&$p, ",")) {
+            // A name can be a type parameter, which is checked once it is known.
+            if (!match ($a) { Int => true, Str => true, Named($n, $x) => true, default => false }) { return fail($pos, "array keys are `int` or `string`"); }
+            $v = try value_type(&$p);
+            $t = Ty::Map($a, $v);
+        }
+        try need(&$p, ">");
+        return Result::Ok($t);
+    }
+    if ($name == "Pid") {
+        try need(&$p, "<");
+        $t = Ty::Void;
+        if (!word(&$p, "void")) { $t = try value_type(&$p); }
+        try need(&$p, ">");
+        return Result::Ok(Ty::Pid($t));
+    }
+    if (in_array($name, ["mixed", "object", "callable", "iterable"])) { return fail($pos, "there is no type `$name`"); }
+    if ($name == "fn") {
+        try need(&$p, "(");
+        $params = try types(&$p, ")");
+        $ret = Ty::Void;
+        if (sym(&$p, ":")) { $ret = try type_(&$p); }
+        return Result::Ok(Ty::Fn($params, $ret));
+    }
+    array<Ty> $args = [];
+    if (sym(&$p, "<")) { $args = try types(&$p, ">"); }
+    return Result::Ok(Ty::Named($name, $args));
+}
+// Types up to `$close`.
+function types(Parser &$p, string $close): Result<array<Ty>, Error> {
+    array<Ty> $all = [];
+    $go = !sym(&$p, $close);
+    while ($go) {
+        $t = try value_type(&$p);
+        $all[] = $t;
+        $go = try more(&$p, $close);
+    }
+    return Result::Ok($all);
+}
+function value_type(Parser &$p): Result<Ty, Error> {
+    $pos = $p->pos();
+    $t = try type_(&$p);
+    if ($t == Ty::Void || $t == Ty::Never) { return fail($pos, "this type can only be what a function returns"); }
+    return Result::Ok($t);
+}
+function param(Parser &$p): Result<Param, Error> {
+    $t = try value_type(&$p);
+    $n = try variable(&$p);
+    return Result::Ok(new Param($t, $n));
+}
+struct Generics { array<string> $names; array<array<Ty>> $bounds; }
+// `<T, U: Shape & Named>` after a name: the names, and what each has to implement.
+function generics(Parser &$p): Result<Generics, Error> {
+    $out = new Generics([], []);
+    if (!sym(&$p, "<")) { return Result::Ok($out); }
+    $go = !sym(&$p, ">");
+    while ($go) {
+        $name = try type_name(&$p);
+        array<Ty> $bounds = [];
+        if (sym(&$p, ":")) { $bounds = try joined(&$p, "&"); }
+        $out->names[] = $name;
+        $out->bounds[] = $bounds;
+        $go = try more(&$p, ">");
+    }
+    return Result::Ok($out);
+}
+// Types with something between them, such as the interfaces after `implements`.
+function joined(Parser &$p, string $by): Result<array<Ty>, Error> {
+    $t = try value_type(&$p);
+    $all = [$t];
+    while (sym(&$p, $by)) {
+        $t = try value_type(&$p);
+        $all[] = $t;
+    }
+    return Result::Ok($all);
+}
+function type_name(Parser &$p): Result<string, Error> {
+    $pos = $p->pos();
+    $name = try ident(&$p, "a name");
+    if (!is_upper(ord($name, 0)) || $name == "Pid") { return fail($pos, "the name of a struct or enum starts with a capital letter, and is not `Pid`"); }
+    return Result::Ok($name);
+}
+
+// ---- Declarations ----
+
+function interface_(Parser &$p, int $pos): Result<Interface, Error> {
+    $name = try type_name(&$p);
+    $g = try generics(&$p);
+    array<Ty> $extends = [];
+    if (word(&$p, "extends")) { $extends = try joined(&$p, ","); }
+    try need(&$p, "{");
+    array<Func> $methods = [];
+    while (!sym(&$p, "}")) {
+        $at = $p->pos();
+        $m = try modifiers(&$p);
+        if ($m->fixed) { return fail($at, "an interface is about values, so its methods cannot be static"); }
+        if ($m->private) { return fail($at, "what is in an interface is there for others, so it cannot be private"); }
+        if (!word(&$p, "function")) { return fail($p->pos(), "an interface only has methods: expected `function`, found " . $p->found()); }
+        $f = try func(&$p, $at, true);
+        $methods[] = $f;
+    }
+    return Result::Ok(new Interface($name, false, $g->names, $g->bounds, $extends, $methods, $pos));
+}
+// With `$open`, there can be a `;` in place of the body.
+function func(Parser &$p, int $pos, bool $open): Result<Func, Error> {
+    $name = try ident(&$p, "a function name");
+    $g = try generics(&$p);
+    try need(&$p, "(");
+    array<Expr> $defaults = [];
+    array<Param> $params = [];
+    $go = !sym(&$p, ")");
+    while ($go) {
+        $t = try value_type(&$p);
+        $by = sym(&$p, "&");
+        $n = try variable(&$p);
+        if ($by && $p->is("=")) { return fail($p->pos(), "a parameter with `&` needs a variable, so it cannot have a default"); }
+        if (sym(&$p, "=")) {
+            $at = $p->pos();
+            $e = try expr(&$p);
+            if (!plain_expr($e)) { return fail($at, "a default cannot use variables"); }
+            $defaults[] = $e;
+        } elseif (count($defaults) > 0) {
+            return fail($p->pos(), "after a parameter with a default, the others need one too");
+        }
+        $params[] = new Param($by ? Ty::Ref($t) : $t, $n);
+        $go = try more(&$p, ")");
+    }
+    $ret = Ty::Void;
+    if (sym(&$p, ":")) { $ret = try type_(&$p); }
+    ?Ty $receives = null;
+    ?int $max = null;
+    if (word(&$p, "receives")) {
+        $receives = try value_type(&$p);
+        if (word(&$p, "max")) {
+            $max = match ($p->peek()) { Int($n) => $n > 0 ? $n : null, default => null };
+            if ($max == null) { return fail($p->pos(), "expected how many messages may wait"); }
+            $p->i++;
+        }
+    }
+    $empty = $open && sym(&$p, ";");
+    array<Stmt> $body = [];
+    if (!$empty) { $body = try block(&$p); }
+    return Result::Ok(new Func($name, false, $g->names, $g->bounds, $params, $defaults, $ret, $receives, $max, false, $empty, $body, null, false, $pos));
+}
+// `extern "sqlite3" { ... }`: what a library or a file in C has.
+function externs(Parser &$p, int $pos, Program &$out): Result<bool, Error> {
+    array<string> $from = [];
+    $go = true;
+    while ($go) {
+        $at = $p->pos();
+        if (!is_string($p->peek())) {
+            return fail($at, "expected the name of a library in quotes, such as `extern \"sqlite3\"`, or of a file such as \"more.c\"");
+        }
+        $name = plain_string($p->peek());
+        if ($name == null) { return fail($at, "expected the name of a library"); }
+        if (!is_library($name) && !str_ends_with($name, ".c")) { return fail($at, "this is not the name of a library or of a `.c` file"); }
+        $p->i++;
+        $from[] = $name;
+        $go = sym(&$p, ",");
+    }
+    $out->externs[] = new Extern($from, $pos);
+    try need(&$p, "{");
+    while (!sym(&$p, "}")) {
+        $pos = $p->pos();
+        $private = try private_word(&$p);
+        if (word(&$p, "type")) {
+            $name = try type_name(&$p);
+            $free = "";
+            if (word(&$p, "free")) { $free = try symbol(&$p); }
+            try need(&$p, ";");
+            $out->structs[] = new Struct($name, [], [], [], true, [], [], $private, [], $free, $pos);
+            continue;
+        }
+        if (!word(&$p, "function")) { return fail($p->pos(), "expected `function` or `type` in `extern`, found " . $p->found()); }
+        $name = try ident(&$p, "a function name");
+        try need(&$p, "(");
+        array<Param> $params = [];
+        array<CTy> $kinds = [];
+        array<CCall> $calls = [];
+        $go = !sym(&$p, ")");
+        while ($go) {
+            $c = new CType(CTy::Void, Ty::Void);
+            if ($p->is_word("fn")) { $c = try c_fn(&$p, &$calls); } else { $c = try c_type(&$p, false); }
+            $n = try variable(&$p);
+            $params[] = new Param($c->ty, $n);
+            $kinds[] = $c->kind;
+            $go = try more(&$p, ")");
+        }
+        $ret = new CType(CTy::Void, Ty::Void);
+        if (sym(&$p, ":")) { $ret = try c_type(&$p, true); }
+        $symbol = $name;
+        if (sym(&$p, "=")) {
+            $at = $p->pos();
+            if (!is_string($p->peek())) { return fail($at, "expected the name in C in quotes"); }
+            $s = plain_string($p->peek());
+            if ($s == null) { return fail($at, "expected the name in C"); }
+            $p->i++;
+            if (!is_c_name($s)) { return fail($at, "a C function cannot have this name"); }
+            $symbol = $s;
+        }
+        if ($p->is("{")) { return fail($p->pos(), "the code of this function is in C, so it ends with `;` here"); }
+        try need(&$p, ";");
+        if (!is_ascii($symbol)) { return fail($pos, "a C function cannot have this name"); }
+        $c = new InC($symbol, $kinds, $ret->kind, $calls);
+        $out->funcs[] = new Func($name, $private, [], [], $params, [], $ret->ty, null, null, false, false, [], $c, false, $pos);
+    }
+    return Result::Ok(true);
+}
+function is_library(string $s): bool {
+    for ($i = 0; $i < strlen($s); $i++) {
+        $c = ord($s, $i);
+        if (!in_name($c) && $c != 45 && $c != 46 && $c != 43) { return false; }
+    }
+    return !str_starts_with($s, "-") && !str_starts_with($s, ".");
+}
+function is_c_name(string $s): bool {
+    for ($i = 0; $i < strlen($s); $i++) { if (!in_name(ord($s, $i))) { return false; } }
+    return $s != "" && !is_digit(ord($s, 0));
+}
+function symbol(Parser &$p): Result<string, Error> {
+    $pos = $p->pos();
+    $name = try ident(&$p, "the name of a C function");
+    if (!is_ascii($name)) { return fail($pos, "a C function cannot have this name"); }
+    return Result::Ok($name);
+}
+// A type of C, and the one that stands for it here.
+struct CType { CTy $kind; Ty $ty; }
+// `fn(i32, i32): i32`: a function that C calls.
+function c_fn(Parser &$p, array<CCall> &$calls): Result<CType, Error> {
+    $p->i++;
+    try need(&$p, "(");
+    array<CTy> $kinds = [];
+    array<Ty> $types = [];
+    $go = !sym(&$p, ")");
+    while ($go) {
+        $pos = $p->pos();
+        $r = try c_type(&$p, false);
+        if ($r->kind == CTy::Ptr || $r->kind == CTy::Bytes) { return fail($pos, "C can only give numbers, bool and string to a function"); }
+        $kinds[] = $r->kind;
+        $types[] = $r->ty;
+        $go = try more(&$p, ")");
+    }
+    $ret = new CType(CTy::Void, Ty::Void);
+    if (sym(&$p, ":")) {
+        $pos = $p->pos();
+        $ret = try c_type(&$p, true);
+        if ($ret->kind == CTy::Ptr || $ret->kind == CTy::Str) {
+            return fail($pos, "a function can only give numbers and bool to C, since nobody would know when to free the rest");
+        }
+    }
+    $calls[] = new CCall($kinds, $ret->kind);
+    return Result::Ok(new CType(CTy::Fn(count($calls) - 1), Ty::Fn($types, $ret->ty)));
+}
+function c_type(Parser &$p, bool $returned): Result<CType, Error> {
+    $pos = $p->pos();
+    $opt = sym(&$p, "?");
+    $name = try path(&$p, "a type of C, such as `i32`, `f64` or `string`");
+    if ($name == "bytes" && $returned) { return fail($pos, "C does not tell how long this is: return a `string`, or write a function in C that does"); }
+    if ($name == "int") { return fail($pos, "write the size that it has in C: `i32` for `int`, `i64` for `long`, `u64` for `size_t`"); }
+    if ($name == "float") { return fail($pos, "write the size that it has in C: `f64` for `double`, `f32` for `float`"); }
+    $t = match ($name) {
+        "i8" => new CType(CTy::Int(8, true), Ty::Int),
+        "i16" => new CType(CTy::Int(16, true), Ty::Int),
+        "i32" => new CType(CTy::Int(32, true), Ty::Int),
+        "i64" => new CType(CTy::Int(64, true), Ty::Int),
+        "u8" => new CType(CTy::Int(8, false), Ty::Int),
+        "u16" => new CType(CTy::Int(16, false), Ty::Int),
+        "u32" => new CType(CTy::Int(32, false), Ty::Int),
+        "u64" => new CType(CTy::Int(64, false), Ty::Int),
+        "f32" => new CType(CTy::Float(32), Ty::Float),
+        "f64" => new CType(CTy::Float(64), Ty::Float),
+        "bool" => new CType(CTy::Bool, Ty::Bool),
+        "string" => new CType(CTy::Str, Ty::Str),
+        "bytes" => new CType(CTy::Bytes, Ty::Str),
+        default => new CType(CTy::Void, Ty::Void),
+    };
+    if ($t->kind == CTy::Void && !($name == "void" && $returned)) {
+        if (!capital($name) || $name == "Pid") {
+            return fail($pos, "`$name` cannot be given to C: use i8 to i64, u8 to u64, f32, f64, bool, string, bytes, or a `type` in `extern`");
+        }
+        $t = new CType(CTy::Ptr, Ty::Named($name, []));
+    }
+    if (!$opt) { return Result::Ok($t); }
+    if ($t->kind != CTy::Str && $t->kind != CTy::Bytes && $t->kind != CTy::Ptr) {
+        return fail($pos, "only a pointer can be null in C: a string or a `type` in `extern`");
+    }
+    return Result::Ok(new CType($t->kind, Ty::Opt($t->ty)));
+}
+function structure(Parser &$p, int $pos, bool $sealed): Result<Struct, Error> {
+    $name = try type_name(&$p);
+    $g = try generics(&$p);
+    if ($p->is_word("extends")) { return fail($p->pos(), "a struct cannot extend another: put one in a field, or use `implements` with an interface"); }
+    $s = new Struct($name, $g->names, $g->bounds, [], $sealed, [], [], false, [], null, $pos);
+    if (word(&$p, "implements")) {
+        $all = try joined(&$p, ",");
+        $s->implements = $all;
+    }
+    try need(&$p, "{");
+    while (!sym(&$p, "}")) {
+        $at = $p->pos();
+        $m = try modifiers(&$p);
+        if (word(&$p, "function")) {
+            $f = try func(&$p, $at, false);
+            $s->methods[] = $f with { private: $m->private, fixed: $m->fixed };
+        } elseif ($m->fixed) {
+            return fail($p->pos(), "expected `function` after `static`, found " . $p->found());
+        } else {
+            $field = try param(&$p);
+            if ($m->private) { $s->hidden[] = $field->name; }
+            $s->fields[] = $field;
+            try need(&$p, ";");
+        }
+    }
+    return Result::Ok($s);
+}
+function enumeration(Parser &$p, int $pos): Result<Enum, Error> {
+    $name = try type_name(&$p);
+    $g = try generics(&$p);
+    $e = new Enum($name, false, $g->names, $g->bounds, [], [], [], $pos);
+    if (word(&$p, "implements")) {
+        $all = try joined(&$p, ",");
+        $e->implements = $all;
+    }
+    try need(&$p, "{");
+    while (!sym(&$p, "}")) {
+        $at = $p->pos();
+        $m = try modifiers(&$p);
+        if (word(&$p, "function")) {
+            $f = try func(&$p, $at, false);
+            $e->methods[] = $f with { private: $m->private, fixed: $m->fixed };
+            continue;
+        }
+        if ($m->private || $m->fixed || !word(&$p, "case")) {
+            return fail($p->pos(), "expected `" . ($m->private || $m->fixed ? "function" : "case` or `function") . "`, found " . $p->found());
+        }
+        $at = $p->pos();
+        $case = try ident(&$p, "a case name");
+        if (!is_upper(ord($case, 0))) { return fail($at, "the name of a case starts with a capital letter"); }
+        array<Param> $fields = [];
+        if (sym(&$p, "(")) {
+            $go = !sym(&$p, ")");
+            while ($go) {
+                $f = try param(&$p);
+                $fields[] = $f;
+                $go = try more(&$p, ")");
+            }
+        }
+        try need(&$p, ";");
+        $e->cases[] = new Case($case, $fields);
+    }
+    return Result::Ok($e);
+}
+
+// ---- Statements ----
+
+function block(Parser &$p): Result<array<Stmt>, Error> {
+    try need(&$p, "{");
+    array<Stmt> $out = [];
+    while (!sym(&$p, "}")) {
+        $s = try stmt(&$p);
+        $out[] = $s;
+    }
+    return Result::Ok($out);
+}
+function stmt(Parser &$p): Result<Stmt, Error> {
+    try deeper(&$p);
+    $r = stmt_in(&$p);
+    $p->depth--;
+    return $r;
+}
+function in_brackets(Parser &$p): Result<Expr, Error> {
+    try need(&$p, "(");
+    $e = try expr(&$p);
+    try need(&$p, ")");
+    return Result::Ok($e);
+}
+function stmt_in(Parser &$p): Result<Stmt, Error> {
+    $pos = $p->pos();
+    if ($p->is("{")) {
+        $b = try block(&$p);
+        return Result::Ok(new Stmt(St::Block($b), $pos));
+    }
+    if (word(&$p, "if")) { return if_rest(&$p, $pos); }
+    if (word(&$p, "while")) {
+        $c = try in_brackets(&$p);
+        $b = try block(&$p);
+        return Result::Ok(new Stmt(St::Loop($c, $b, []), $pos));
+    }
+    if (word(&$p, "for")) {
+        try need(&$p, "(");
+        array<Stmt> $all = [];
+        if (!$p->is(";")) { $s = try simple(&$p); $all[] = $s; }
+        try need(&$p, ";");
+        $c = new Expr(Ex::Bool(true), $pos);
+        if (!$p->is(";")) { $c = try expr(&$p); }
+        try need(&$p, ";");
+        array<Stmt> $step = [];
+        if (!$p->is(")")) { $s = try simple(&$p); $step[] = $s; }
+        try need(&$p, ")");
+        $b = try block(&$p);
+        $all[] = new Stmt(St::Loop($c, $b, $step), $pos);
+        return Result::Ok(new Stmt(St::Block($all), $pos));
+    }
+    if (word(&$p, "foreach")) {
+        try need(&$p, "(");
+        $e = try expr(&$p);
+        if (!word(&$p, "as")) { return fail($p->pos(), "expected `as`, found " . $p->found()); }
+        ?string $k = null;
+        if ($p->is_var() && $p->then("=>")) {
+            $k = try variable(&$p);
+            $p->i++;
+        }
+        // `as [$a, $b]` is a variable that is taken apart first. Nobody can write a name with a `$` in it.
+        $at = $p->pos();
+        $v = "u\$$at";
+        array<Target> $parts = [];
+        if ($p->is("[")) { $parts = try targets(&$p); } else { $v = try variable(&$p); }
+        try need(&$p, ")");
+        $body = try block(&$p);
+        if (count($parts) > 0) { $body = array_merge([new Stmt(St::Unpack($parts, var_expr($v, $at)), $at)], $body); }
+        return Result::Ok(new Stmt(St::Foreach($e, $k, $v, $body), $pos));
+    }
+    if ($p->is_word("match") || $p->is_word("receive")) {
+        // As a statement of its own these need no `;`.
+        $e = try expr(&$p);
+        $whole = match ($e->kind) { Match($s, $a) => true, Receive($a, $b) => true, default => false };
+        if (!sym(&$p, ";") && !$whole) { try need(&$p, ";"); }
+        return Result::Ok(new Stmt(St::Do($e), $pos));
+    }
+    $s = try simple(&$p);
+    try need(&$p, ";");
+    return Result::Ok($s);
+}
+function if_rest(Parser &$p, int $pos): Result<Stmt, Error> {
+    try deeper(&$p);
+    $r = if_in(&$p, $pos);
+    $p->depth--;
+    return $r;
+}
+function if_in(Parser &$p, int $pos): Result<Stmt, Error> {
+    $c = try in_brackets(&$p);
+    $then = try block(&$p);
+    $at = $p->pos();
+    array<Stmt> $other = [];
+    if (word(&$p, "elseif")) {
+        $s = try if_rest(&$p, $at);
+        $other = [$s];
+    } elseif (word(&$p, "else")) {
+        $at = $p->pos();
+        if (word(&$p, "if")) {
+            $s = try if_rest(&$p, $at);
+            $other = [$s];
+        } else {
+            $other = try block(&$p);
+        }
+    }
+    return Result::Ok(new Stmt(St::If($c, $then, $other), $pos));
+}
+const SETS = ["+%=", "-%=", "*%=", "+=", "-=", "*=", "/=", "%=", ".=", "|=", "&=", "^="];
+// A statement that ends in `;` or can stand in the head of a `for`.
+function simple(Parser &$p): Result<Stmt, Error> {
+    $pos = $p->pos();
+    $kind = try simple_in(&$p, $pos);
+    return Result::Ok(new Stmt($kind, $pos));
+}
+function simple_in(Parser &$p, int $pos): Result<St, Error> {
+    if (word(&$p, "echo")) {
+        $e = try expr(&$p);
+        $all = [$e];
+        while (sym(&$p, ",")) { $e = try expr(&$p); $all[] = $e; }
+        return Result::Ok(St::Echo($all));
+    }
+    if (word(&$p, "return")) {
+        if ($p->is(";") || $p->is(",") || $p->is("}")) { return Result::Ok(St::Return(null)); }
+        $e = try expr(&$p);
+        return Result::Ok(St::Return($e));
+    }
+    if (word(&$p, "break")) { return Result::Ok(St::Break); }
+    if (word(&$p, "continue")) { return Result::Ok(St::Continue); }
+    if (word(&$p, "unset")) {
+        $e = try in_brackets(&$p);
+        return Result::Ok(St::Unset($e));
+    }
+    // `int $x = ...`: a type followed by a variable. Anything else is read again as an expression.
+    if (($p->is_id() || $p->is("?")) && !$p->is_word("try") && !$p->is_word("await") && !$p->is_word("async")) {
+        $i = $p->i;
+        $depth = $p->depth;
+        match (type_(&$p)) {
+            Ok($t) => {
+                match ($p->peek()) {
+                    Var($n) => {
+                        $p->i++;
+                        try need(&$p, "=");
+                        $e = try expr(&$p);
+                        return Result::Ok(St::Let($t, $n, $e));
+                    }
+                    default => {}
+                }
+            }
+            Err($e) => {}
+        }
+        $p->i = $i;
+        $p->depth = $depth;
+    }
+    if ($p->is("[") && unpacks($p)) {
+        $t = try targets(&$p);
+        try need(&$p, "=");
+        $e = try expr(&$p);
+        return Result::Ok(St::Unpack($t, $e));
+    }
+    $e = try expr(&$p);
+    if ($p->is("[") && $p->then("]")) {
+        $p->i += 2;
+        try need(&$p, "=");
+        $v = try expr(&$p);
+        return Result::Ok(St::Push($e, $v));
+    }
+    if (sym(&$p, "++")) { return Result::Ok(St::Set($e, "+", int_expr(1, $pos))); }
+    if (sym(&$p, "--")) { return Result::Ok(St::Set($e, "-", int_expr(1, $pos))); }
+    if (sym(&$p, "=")) {
+        $v = try expr(&$p);
+        $n = var_of($e);
+        if ($n != null) { return Result::Ok(St::Let(null, $n, $v)); }
+        return Result::Ok(St::Set($e, "", $v));
+    }
+    match ($p->peek()) {
+        Sym($s) => {
+            if (in_array($s, SETS)) {
+                $p->i++;
+                $v = try expr(&$p);
+                return Result::Ok(St::Set($e, substr($s, 0, strlen($s) - 1), $v));
+            }
+        }
+        default => {}
+    }
+    return Result::Ok(St::Do($e));
+}
+
+// The arguments of a call, after `(`. They can have names: `f(1, size: 2)`.
+function args(Parser &$p): Result<array<Expr>, Error> {
+    array<Expr> $all = [];
+    $go = !sym(&$p, ")");
+    while ($go) {
+        $pos = $p->pos();
+        if ($p->is_id() && $p->then(":")) {
+            $name = try ident(&$p, "the name of a parameter");
+            $p->i++;
+            $e = try arg(&$p);
+            $all[] = new Expr(Ex::Named($name, $e), $pos);
+        } else {
+            $e = try arg(&$p);
+            $all[] = $e;
+        }
+        $go = try more(&$p, ")");
+    }
+    return Result::Ok($all);
+}
+function arg(Parser &$p): Result<Expr, Error> {
+    $pos = $p->pos();
+    if (!sym(&$p, "&")) { return expr(&$p); }
+    $p->muts = true;
+    $n = try variable(&$p);
+    return Result::Ok(new Expr(Ex::Mut($n), $pos));
+}
+// Whether `[` starts `[$a, $b] = ...` here.
+function unpacks(Parser $p): bool {
+    $depth = 0;
+    for ($i = 0; $p->i + $i < count($p->toks); $i++) {
+        match ($p->toks[$p->i + $i]->tok) {
+            Sym($s) => {
+                if ($s == "[" || $s == "(" || $s == "{") { $depth++; }
+                if ($s == "]" || $s == ")" || $s == "}") { $depth--; }
+                if ($s == ";") { return false; }
+            }
+            Eof => return false,
+            default => {}
+        }
+        if ($depth == 0) { return match ($p->peek_at($i + 1)) { Sym($s) => $s == "=", default => false }; }
+    }
+    return false;
+}
+// The places in `[$a, "key" => $b, , [$c]]`.
+function targets(Parser &$p): Result<array<Target>, Error> {
+    try deeper(&$p);
+    $r = targets_in(&$p);
+    $p->depth--;
+    return $r;
+}
+function targets_in(Parser &$p): Result<array<Target>, Error> {
+    $start = $p->pos();
+    try need(&$p, "[");
+    array<Target> $all = [];
+    $go = !sym(&$p, "]");
+    while ($go) {
+        $pos = $p->pos();
+        if ($p->is(",") || word(&$p, "_")) {
+            $all[] = new Target(null, To::Skip, $pos);
+        } else {
+            $first = try target(&$p);
+            if (sym(&$p, "=>")) {
+                ?Expr $key = match ($first) { Place($e) => $e, default => null };
+                if ($key == null) { return fail($pos, "this cannot be a key"); }
+                $to = try target(&$p);
+                $all[] = new Target($key, $to, $pos);
+            } else {
+                $all[] = new Target(null, $first, $pos);
+            }
+        }
+        $go = try more(&$p, "]");
+    }
+    if (array_all($all, fn($t) => match ($t->to) { Skip => true, default => false })) {
+        return fail($start, "there is no variable in here to put something in");
+    }
+    if (array_any($all, fn($t) => $t->key != null) && array_any($all, fn($t) => $t->key == null)) {
+        return fail($start, "either everything in here has a key, or nothing has");
+    }
+    return Result::Ok($all);
+}
+function target(Parser &$p): Result<To, Error> {
+    if ($p->is("[")) {
+        $t = try targets(&$p);
+        return Result::Ok(To::Parts($t));
+    }
+    $e = try expr(&$p);
+    return Result::Ok(To::Place($e));
+}
+
+// ---- Expressions ----
+
+function expr(Parser &$p): Result<Expr, Error> {
+    try deeper(&$p);
+    $r = expr_in(&$p);
+    $p->depth--;
+    return $r;
+}
+function expr_in(Parser &$p): Result<Expr, Error> {
+    $pos = $p->pos();
+    $c = try binary(&$p, 0);
+    if (!sym(&$p, "?")) { return Result::Ok($c); }
+    $a = try expr(&$p);
+    try need(&$p, ":");
+    $b = try expr(&$p);
+    return Result::Ok(new Expr(Ex::Cond($c, $a, $b), $pos));
+}
+function precedence(string $op): int {
+    return match ($op) {
+        "??" => 1,
+        "||" => 2,
+        "&&" => 3,
+        "==", "===", "!=", "!==" => 4,
+        "<", ">", "<=", ">=" => 5,
+        "|" => 6,
+        "^" => 7,
+        "&" => 8,
+        "." => 9,
+        "<<", ">>" => 10,
+        "+", "-", "+%", "-%" => 11,
+        "*", "/", "%", "*%" => 12,
+        default => 0,
+    };
+}
+function binary(Parser &$p, int $min): Result<Expr, Error> {
+    $l = try unary(&$p);
+    while (true) {
+        $op = match ($p->peek()) { Sym($s) => $s, default => "" };
+        // `>>` is two tokens, since it also ends a type such as `array<array<int>>`.
+        $shift = $op == ">" && $p->then(">") && $p->toks[$p->i + 1]->pos == $p->pos() + 1;
+        if ($shift) { $op = ">>"; }
+        $prec = precedence($op);
+        if ($prec == 0 || $prec < $min) { return Result::Ok($l); }
+        $pos = $p->pos();
+        $p->i += $shift ? 2 : 1;
+        // `??` groups to the right, the others to the left.
+        try deeper(&$p);
+        $r = try binary(&$p, $prec == 1 ? 1 : $prec + 1);
+        $p->depth--;
+        $l = new Expr(Ex::Bin($op == "===" ? "==" : ($op == "!==" ? "!=" : $op), $l, $r), $pos);
+    }
+}
+function unary(Parser &$p): Result<Expr, Error> {
+    try deeper(&$p);
+    $r = unary_in(&$p);
+    $p->depth--;
+    return $r;
+}
+function unary_in(Parser &$p): Result<Expr, Error> {
+    $pos = $p->pos();
+    if (sym(&$p, "!")) { $e = try unary(&$p); return Result::Ok(new Expr(Ex::Not($e), $pos)); }
+    if (sym(&$p, "-")) { $e = try unary(&$p); return Result::Ok(new Expr(Ex::Neg($e), $pos)); }
+    if (sym(&$p, "~")) { $e = try unary(&$p); return Result::Ok(new Expr(Ex::Flip($e), $pos)); }
+    if (word(&$p, "try")) { $e = try unary(&$p); return Result::Ok(new Expr(Ex::Try($e), $pos)); }
+    // Without `(` behind them these cannot be functions, so programs can still have their own with these names.
+    if (!$p->then("(")) {
+        if (word(&$p, "await")) { $e = try unary(&$p); return Result::Ok(new Expr(Ex::Call("await", [$e]), $pos)); }
+        if (word(&$p, "async")) {
+            $e = try unary(&$p);
+            if (!match ($e->kind) { Call($n, $a) => true, Method($o, $n, $a) => true, Apply($f, $a) => true, default => false }) {
+                return fail($e->pos, "after `async` comes a call, as in `async load(\$url)`");
+            }
+            return Result::Ok(new Expr(Ex::Call("async", [new Expr(Ex::Lambda(new Lambda([], null, Body::One($e))), $pos)]), $pos));
+        }
+    }
+    $e = try primary(&$p);
+    return postfix(&$p, $e);
+}
+function postfix(Parser &$p, Expr $first): Result<Expr, Error> {
+    $e = $first;
+    while (true) {
+        $pos = $p->pos();
+        if ($p->is("?->")) {
+            // All that follows is only done if this is not null.
+            $name = "n\$$pos";
+            $p->toks[$p->i] = new Token(Tok::Sym("->"), $pos);
+            try deeper(&$p);
+            $rest = try postfix(&$p, var_expr($name, $pos));
+            $p->depth--;
+            return Result::Ok(new Expr(Ex::Safe($e, $name, $rest), $pos));
+        }
+        if (sym(&$p, "->")) {
+            $name = try ident(&$p, "a field or method name");
+            if (sym(&$p, "(")) {
+                $a = try args(&$p);
+                $e = new Expr(Ex::Method($e, $name, $a), $pos);
+            } else {
+                $e = new Expr(Ex::Field($e, $name), $pos);
+            }
+        } elseif ($p->is("[") && !$p->then("]")) {
+            $p->i++;
+            $i = try expr(&$p);
+            try need(&$p, "]");
+            $e = new Expr(Ex::Index($e, $i), $pos);
+        } elseif ($p->is("(") && match ($e->kind) { Match($a, $b) => false, Receive($a, $b) => false, Lambda($l) => false, default => true }) {
+            $p->i++;
+            $a = try args(&$p);
+            $e = new Expr(Ex::Apply($e, $a), $pos);
+        } elseif (word(&$p, "with")) {
+            try need(&$p, "{");
+            array<Given> $fields = [];
+            $go = !sym(&$p, "}");
+            while ($go) {
+                $n = try ident(&$p, "a field name");
+                try need(&$p, ":");
+                $v = try expr(&$p);
+                $fields[] = new Given($n, $v);
+                $go = try more(&$p, "}");
+            }
+            $e = new Expr(Ex::With($e, $fields), $pos);
+        } else {
+            return Result::Ok($e);
+        }
+    }
+}
+function primary(Parser &$p): Result<Expr, Error> {
+    $pos = $p->pos();
+    $tok = $p->peek();
+    match ($tok) {
+        Int($v) => { $p->i++; return Result::Ok(new Expr(Ex::Int($v), $pos)); }
+        Big($v) => { $p->i++; return Result::Ok(new Expr(Ex::Big($v), $pos)); }
+        Float($v) => { $p->i++; return Result::Ok(new Expr(Ex::Float($v), $pos)); }
+        Var($n) => { $p->i++; return Result::Ok(var_expr($n, $pos)); }
+        Str($parts) => {
+            $p->i++;
+            array<Piece> $out = [];
+            foreach ($parts as $part) {
+                match ($part) {
+                    Lit($s) => { $out[] = Piece::Lit($s); }
+                    Code($a, $b) => {
+                        $toks = try lex($p->src, $a, $b);
+                        $inner = new Parser($p->src, $toks, 0, $p->depth, false);
+                        $e = try expr(&$inner);
+                        if (!$inner->ended()) { return fail($inner->pos(), "unexpected {$inner->found()} inside a string"); }
+                        if ($inner->muts) { $p->muts = true; }
+                        $out[] = Piece::Code($e);
+                    }
+                }
+            }
+            return Result::Ok(new Expr(Ex::Str($out), $pos));
+        }
+        Sym($s) => {
+            if ($s == "(") { return in_brackets(&$p); }
+            if ($s == "[") { $p->i++; return list_items(&$p, $pos); }
+        }
+        Id($name) => { $p->i++; return named(&$p, $name, $pos); }
+        Eof => {}
+    }
+    return fail($pos, "expected a value, found " . $p->found());
+}
+function list_items(Parser &$p, int $pos): Result<Expr, Error> {
+    array<Expr> $items = [];
+    array<Pair> $pairs = [];
+    $go = !sym(&$p, "]");
+    while ($go) {
+        $a = try expr(&$p);
+        if (sym(&$p, "=>")) {
+            $b = try expr(&$p);
+            $pairs[] = new Pair($a, $b);
+        } else {
+            $items[] = $a;
+        }
+        $go = try more(&$p, "]");
+    }
+    if (count($pairs) == 0) { return Result::Ok(new Expr(Ex::List($items), $pos)); }
+    if (count($items) == 0) { return Result::Ok(new Expr(Ex::Map($pairs), $pos)); }
+    return fail($pos, "either every item of an array has a key, or none has");
+}
+// What starts with a word.
+function named(Parser &$p, string $name, int $pos): Result<Expr, Error> {
+    $kind = try named_in(&$p, $name, $pos);
+    return Result::Ok(new Expr($kind, $pos));
+}
+function named_in(Parser &$p, string $name, int $pos): Result<Ex, Error> {
+    match ($name) {
+        "true" => return Result::Ok(Ex::Bool(true)),
+        "false" => return Result::Ok(Ex::Bool(false)),
+        "null" => return Result::Ok(Ex::Null),
+        "new" => {
+            $of = try path(&$p, "a struct name");
+            try need(&$p, "(");
+            array<Given> $args = [];
+            $go = !sym(&$p, ")");
+            while ($go) {
+                ?string $n = null;
+                if ($p->is_id() && $p->then(":")) {
+                    $n = try ident(&$p, "a field name");
+                    $p->i++;
+                }
+                $v = try expr(&$p);
+                $args[] = new Given($n, $v);
+                $go = try more(&$p, ")");
+            }
+            return Result::Ok(Ex::New($of, $args));
+        }
+        "spawn" => {
+            $of = try path(&$p, "a function to spawn");
+            if (sym(&$p, "::")) {
+                $method = try ident(&$p, "the name of a static method");
+                $of = "$of::$method";
+            }
+            try need(&$p, "(");
+            $a = try args(&$p);
+            return Result::Ok(Ex::Spawn($of, $a));
+        }
+        "match" => {
+            $e = try in_brackets(&$p);
+            $a = try arms(&$p, false);
+            return Result::Ok(Ex::Match($e, $a->arms));
+        }
+        "receive" => {
+            $a = try arms(&$p, true);
+            return Result::Ok(Ex::Receive($a->arms, $a->after));
+        }
+        "fn" => {
+            try need(&$p, "(");
+            array<LambdaParam> $params = [];
+            $go = !sym(&$p, ")");
+            while ($go) {
+                ?Ty $t = null;
+                if (!$p->is_var()) { $t = try value_type(&$p); }
+                $n = try variable(&$p);
+                $params[] = new LambdaParam($t, $n);
+                $go = try more(&$p, ")");
+            }
+            ?Ty $ret = null;
+            if (sym(&$p, ":")) { $ret = try type_(&$p); }
+            if (sym(&$p, "=>")) {
+                $e = try expr(&$p);
+                return Result::Ok(Ex::Lambda(new Lambda($params, $ret, Body::One($e))));
+            }
+            $b = try block(&$p);
+            return Result::Ok(Ex::Lambda(new Lambda($params, $ret, Body::Block($b))));
+        }
+        "function" => return fail($pos, 'write a function as a value like this: `fn(int $x) => $x + 1`, or with `{ ... }`'),
+        "throw" => return fail($pos, "there are no exceptions: return a `Result<T, E>` or `?T`, or use `panic()`"),
+        default => {}
+    }
+    if (sym(&$p, "::")) {
+        $case = try ident(&$p, "a case name");
+        if (capital($case)) {
+            array<Expr> $a = [];
+            if (sym(&$p, "(")) { $a = try args(&$p); }
+            return Result::Ok(Ex::Case($name, $case, $a));
+        }
+        $full = "$name::$case";
+        if ($p->is("(") && $p->then("...")) {
+            $p->i += 2;
+            try need(&$p, ")");
+            return Result::Ok(Ex::Ref($full));
+        }
+        try need(&$p, "(");
+        $a = try args(&$p);
+        return Result::Ok(Ex::Call($full, $a));
+    }
+    if ($p->is("(") && $p->then("...")) {
+        $p->i += 2;
+        try need(&$p, ")");
+        return Result::Ok(Ex::Ref($name));
+    }
+    if (sym(&$p, "(")) {
+        $a = try args(&$p);
+        return Result::Ok(Ex::Call($name, $a));
+    }
+    if (capital($name)) { return Result::Ok(Ex::Const($name)); }
+    return fail($pos, 'unexpected `' . $name . '` (a variable starts with `$`)');
+}
+
+struct Arms { array<Arm> $arms; ?After $after; }
+function arms(Parser &$p, bool $receive): Result<Arms, Error> {
+    try need(&$p, "{");
+    $out = new Arms([], null);
+    while (!sym(&$p, "}")) {
+        $pos = $p->pos();
+        if ($receive && word(&$p, "after")) {
+            if ($out->after != null) { return fail($pos, "there can only be one `after`"); }
+            $ms = try expr(&$p);
+            try need(&$p, "=>");
+            $b = try body(&$p);
+            $out->after = new After($ms, $b);
+            continue;
+        }
+        $pat = try pattern(&$p, $receive);
+        $pats = [$pat];
+        while (sym(&$p, ",") && !$p->is("=>")) {
+            $pat = try pattern(&$p, $receive);
+            $pats[] = $pat;
+        }
+        try need(&$p, "=>");
+        $b = try body(&$p);
+        $out->arms[] = new Arm($pats, $b, $pos);
+    }
+    return Result::Ok($out);
+}
+function arm_end(Parser &$p): Result<bool, Error> {
+    if (!sym(&$p, ",") && !$p->is("}")) { return need(&$p, ","); }
+    return Result::Ok(true);
+}
+// What follows `=>`. A comma is needed after an expression that is not the last, but not after a block.
+function body(Parser &$p): Result<Body, Error> {
+    if ($p->is("{")) {
+        $b = try block(&$p);
+        sym(&$p, ",");
+        return Result::Ok(Body::Block($b));
+    }
+    $pos = $p->pos();
+    if (word(&$p, "echo")) {
+        // One value only: the comma belongs to the arms.
+        $e = try expr(&$p);
+        try arm_end(&$p);
+        return Result::Ok(Body::Block([new Stmt(St::Echo([$e]), $pos)]));
+    }
+    if ($p->is_word("return") || $p->is_word("break") || $p->is_word("continue")) {
+        $s = try simple(&$p);
+        try arm_end(&$p);
+        return Result::Ok(Body::Block([$s]));
+    }
+    $e = try expr(&$p);
+    try arm_end(&$p);
+    return Result::Ok(Body::One($e));
+}
+function pattern(Parser &$p, bool $receive): Result<Pat, Error> {
+    if (word(&$p, "default")) { return Result::Ok(Pat::Any); }
+    match ($p->peek()) {
+        Id($name) => {
+            if (capital($name) && $name != "Pid" || $name == "self" && $p->then("::")) {
+                $p->i++;
+                ?string $of = null;
+                $case = $name;
+                if (sym(&$p, "::")) {
+                    $of = $name;
+                    $case = try ident(&$p, "a case name");
+                }
+                array<?string> $binds = [];
+                if (sym(&$p, "(")) {
+                    $go = !sym(&$p, ")");
+                    while ($go) {
+                        if (word(&$p, "_")) { $binds[] = null; } else { $n = try variable(&$p); $binds[] = $n; }
+                        $go = try more(&$p, ")");
+                    }
+                }
+                return Result::Ok(Pat::Case($of, $case, $binds, null));
+            }
+        }
+        default => {}
+    }
+    if ($receive) {
+        ?Ty $t = null;
+        if (!$p->is_var()) { $t = try value_type(&$p); }
+        $n = try variable(&$p);
+        return Result::Ok(Pat::Bind($t, $n));
+    }
+    $e = try expr(&$p);
+    return Result::Ok(Pat::Value($e));
+}

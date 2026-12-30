@@ -1,0 +1,2 @@
+function main() { $x = async 5; }
+// error: after `async` comes a call

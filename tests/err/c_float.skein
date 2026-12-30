@@ -1,0 +1,2 @@
+extern "c" { function f(): float; } // error: `f64` for `double`
+function main() {}

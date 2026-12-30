@@ -1,0 +1,1 @@
+function f(?string $x): int { return strlen($x); } function main() {} // error: this can be null

@@ -1,0 +1,3 @@
+function a(string $s) { $s[0] = "x"; } // error: a character of a string cannot be changed
+function b(string $s) { echo $s["a"]; } // error: expected int, found string
+function main() {}

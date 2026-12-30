@@ -1,0 +1,16 @@
+// What is known about a variable must be forgotten when a loop can change it.
+function next(int $n): ?int { return $n > 0 ? $n - 1 : null; }
+function main() {
+    ?int $x = 3;
+    while ($x != null) {
+        echo $x, "\n";
+        $x = next($x);
+    }
+    // out: 3
+    // out: 2
+    // out: 1
+    // out: 0
+    ?string $s = "a";
+    if ($s == null) { return; }
+    echo strlen($s), "\n"; // out: 1
+}

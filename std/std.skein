@@ -1,0 +1,495 @@
+// The standard library. Every program can use what is in here, and only what it uses is compiled.
+// Names that start with `__` are built into the compiler, and can only be used here.
+
+enum Result<T, E> { case Ok(T $value); case Err(E $error); }
+
+// The value, or a crash if there is none.
+function unwrap<T, E>(Result<T, E> $r, string $message = ""): T {
+    return match ($r) { Ok($v) => $v, Err($e) => panic(($message == "" ? "" : $message . ": ") . __text($e)) };
+}
+function ok_or<T, E>(?T $value, E $error): Result<T, E> {
+    if ($value == null) { return Result::Err($error); }
+    return Result::Ok($value);
+}
+function is_ok<T, E>(Result<T, E> $r): bool {
+    return match ($r) { Ok($v) => true, Err($e) => false };
+}
+function value_or<T, E>(Result<T, E> $r, T $default): T {
+    return match ($r) { Ok($v) => $v, Err($e) => $default };
+}
+
+// ---- Arrays ----
+
+function range(int $from, int $to, int $step = 1): array<int> {
+    if ($step == 0) { panic("range() needs a step other than 0"); }
+    array<int> $out = [];
+    if ($step > 0) {
+        for ($i = $from; $i <= $to; $i += $step) { $out[] = $i; }
+    } else {
+        for ($i = $from; $i >= $to; $i += $step) { $out[] = $i; }
+    }
+    return $out;
+}
+function array_map<T, U>(fn(T): U $f, array<T> $list): array<U> {
+    array<U> $out = [];
+    foreach ($list as $v) { $out[] = $f($v); }
+    return $out;
+}
+function array_filter<T>(array<T> $list, fn(T): bool $f): array<T> {
+    array<T> $out = [];
+    foreach ($list as $v) { if ($f($v)) { $out[] = $v; } }
+    return $out;
+}
+function array_reduce<T, U>(array<T> $list, fn(U, T): U $f, U $start): U {
+    $all = $start;
+    foreach ($list as $v) { $all = $f($all, $v); }
+    return $all;
+}
+function array_any<T>(array<T> $list, fn(T): bool $f): bool {
+    foreach ($list as $v) { if ($f($v)) { return true; } }
+    return false;
+}
+function array_all<T>(array<T> $list, fn(T): bool $f): bool {
+    foreach ($list as $v) { if (!$f($v)) { return false; } }
+    return true;
+}
+function array_find<T>(array<T> $list, fn(T): bool $f): ?T {
+    foreach ($list as $v) { if ($f($v)) { return $v; } }
+    return null;
+}
+function array_search<T>(T $value, array<T> $list): ?int {
+    foreach ($list as $i => $v) { if ($v == $value) { return $i; } }
+    return null;
+}
+function in_array<T>(T $value, array<T> $list): bool {
+    foreach ($list as $v) { if ($v == $value) { return true; } }
+    return false;
+}
+function array_first<T>(array<T> $list): ?T { return $list[0] ?? null; }
+function array_last<T>(array<T> $list): ?T { return $list[count($list) - 1] ?? null; }
+function array_sum<T>(array<T> $list): __Wide<T> {
+    __Wide<T> $sum = 0;
+    foreach ($list as $v) { $sum += $v; }
+    return $sum;
+}
+function array_slice<T>(array<T> $list, int $from, ?int $length = null): array<T> {
+    $n = count($list);
+    $start = $from < 0 ? max(0, $n + $from) : min($from, $n);
+    $end = $n;
+    if ($length != null) { $end = $length < 0 ? $n + $length : min($n - $start, $length) + $start; }
+    array<T> $out = [];
+    for ($i = $start; $i < $end; $i++) { $out[] = $list[$i]; }
+    return $out;
+}
+function array_merge<T>(array<T> $a, array<T> $b): array<T> {
+    $out = $a;
+    foreach ($b as $v) { $out[] = $v; }
+    return $out;
+}
+function array_reverse<T>(array<T> $list): array<T> {
+    array<T> $out = [];
+    for ($i = count($list) - 1; $i >= 0; $i--) { $out[] = $list[$i]; }
+    return $out;
+}
+function array_keys<K, V>(array<K, V> $map): array<K> {
+    array<K> $out = [];
+    foreach ($map as $k => $v) { $out[] = $k; }
+    return $out;
+}
+function array_values<K, V>(array<K, V> $map): array<V> {
+    array<V> $out = [];
+    foreach ($map as $v) { $out[] = $v; }
+    return $out;
+}
+function group_by<T, K>(array<T> $list, fn(T): K $key): array<K, array<T>> {
+    array<K, array<T>> $out = [];
+    foreach ($list as $v) {
+        $k = $key($v);
+        if (!isset($out[$k])) { $out[$k] = []; }
+        $out[$k][] = $v;
+    }
+    return $out;
+}
+// The three below give a sorted copy. Values that compare as equal stay in their order.
+function sort<T>(array<T> $list): array<T> { return __sort($list); }
+function sort_compared<T>(array<T> $list): array<T> { return usort($list, fn($a, $b) => $a < $b ? -1 : ($b < $a ? 1 : 0)); }
+function sort_by<T, K>(array<T> $list, fn(T): K $key): array<T> {
+    array<T> $out = [];
+    foreach (__order(array_map($key, $list)) as $i) { $out[] = $list[$i]; }
+    return $out;
+}
+function order_compared<K>(array<K> $keys): array<int> {
+    return usort(range(0, count($keys) - 1), fn($a, $b) => $keys[$a] < $keys[$b] ? -1 : ($keys[$b] < $keys[$a] ? 1 : 0));
+}
+function usort<T>(array<T> $list, fn(T, T): int $compare): array<T> {
+    $n = count($list);
+    $from = $list;
+    // Short runs are sorted by insertion, and then merged into ever longer ones.
+    for ($start = 0; $start < $n; $start += 8) {
+        for ($i = $start + 1; $i < min($start + 8, $n); $i++) {
+            $v = $from[$i];
+            $j = $i;
+            while ($j > $start && $compare($from[$j - 1], $v) > 0) { $from[$j] = $from[$j - 1]; $j--; }
+            $from[$j] = $v;
+        }
+    }
+    $to = $from;
+    for ($width = 8; $width < $n; $width *= 2) {
+        for ($start = 0; $start < $n; $start += 2 * $width) {
+            $mid = min($start + $width, $n);
+            $end = min($start + 2 * $width, $n);
+            $a = $start;
+            $b = $mid;
+            for ($k = $start; $k < $end; $k++) {
+                if ($a < $mid && ($b >= $end || $compare($from[$a], $from[$b]) <= 0)) { $to[$k] = $from[$a]; $a++; }
+                else { $to[$k] = $from[$b]; $b++; }
+            }
+        }
+        $swap = $from;
+        $from = $to;
+        $to = $swap;
+    }
+    return $from;
+}
+
+// ---- Strings ----
+
+function strpos(string $text, string $find, int $from = 0): ?int {
+    $at = __find($text, $find, $from);
+    return $at < 0 ? null : $at;
+}
+function str_starts_with(string $text, string $start): bool { return substr($text, 0, strlen($start)) == $start; }
+function str_ends_with(string $text, string $end): bool {
+    $n = strlen($end);
+    return $n <= strlen($text) && substr($text, strlen($text) - $n, $n) == $end;
+}
+function str_replace(string $find, string $replace, string $text): string {
+    return $find == "" ? $text : implode($replace, explode($find, $text));
+}
+function ltrim(string $text, string $chars = " \t\n\r"): string {
+    $i = 0;
+    while ($i < strlen($text) && str_contains($chars, substr($text, $i, 1))) { $i++; }
+    return substr($text, $i, strlen($text));
+}
+function rtrim(string $text, string $chars = " \t\n\r"): string {
+    $n = strlen($text);
+    while ($n > 0 && str_contains($chars, substr($text, $n - 1, 1))) { $n--; }
+    return substr($text, 0, $n);
+}
+function trim(string $text, string $chars = " \t\n\r"): string { return rtrim(ltrim($text, $chars), $chars); }
+function str_pad_left(string $text, int $length, string $pad = " "): string {
+    return strlen($text) >= $length || $pad == "" ? $text : substr(str_repeat($pad, $length), 0, $length - strlen($text)) . $text;
+}
+function str_pad_right(string $text, int $length, string $pad = " "): string {
+    return strlen($text) >= $length || $pad == "" ? $text : $text . substr(str_repeat($pad, $length), 0, $length - strlen($text));
+}
+function dechex(int $n): string {
+    if ($n == 0) { return "0"; }
+    $out = "";
+    for ($left = 16; $left > 0 && $n != 0; $left--) {
+        $out = substr("0123456789abcdef", $n & 15, 1) . $out;
+        $n = ($n >> 4) & 0x0fffffffffffffff;
+    }
+    return $out;
+}
+
+// ---- Numbers ----
+
+const PI = 3.141592653589793;
+function ceil(float $x): float { return -floor(-$x); }
+function round(float $x, int $digits = 0): float {
+    $scale = pow(10.0, $digits);
+    return ($x < 0 ? -floor(-$x * $scale + 0.5) : floor($x * $scale + 0.5)) / $scale;
+}
+
+// ---- Processes ----
+
+// Where the answer to a question has to go.
+sealed struct Reply<T> { int $pid; int $id; }
+
+function reply<T>(Reply<T> $to, T $value) { __reply($to->pid, $to->id, $value); }
+
+// Sends the message that `$question` makes, and waits for the reply. Null if none came in time.
+function ask<M, T>(Pid<M> $pid, fn(Reply<T>): M $question, int $timeout_ms = 5000): ?T {
+    $id = __ask();
+    send($pid, $question(new Reply(pid: __pid(), id: $id)));
+    ?T $answer = __answer($id, $timeout_ms);
+    return $answer;
+}
+
+enum Supervise { case Ended(int $child); }
+
+// Starts the children, and starts each again when it ends. Gives up, and crashes, after more than `$restarts`
+// within `$within_ms`. The children end together with it.
+function supervisor(array<fn(): Pid<void>> $children, int $restarts = 10, int $within_ms = 5000) receives Supervise {
+    foreach ($children as $i => $start) { supervise_child($start, $i); }
+    array<int> $times = [];
+    while (true) {
+        receive {
+            Ended($i) => {
+                $now = time_ms();
+                $times = array_filter($times, fn($t) => $now - $t < $within_ms);
+                $times[] = $now;
+                if (count($times) > $restarts) { panic("a child ended too often: gave up after $restarts restarts"); }
+                supervise_child($children[$i], $i);
+            }
+        }
+    }
+}
+function supervise_child(fn(): Pid<void> $start, int $i) receives Supervise {
+    $pid = $start();
+    own($pid);
+    monitor($pid, Supervise::Ended($i));
+}
+
+// ---- Tests ----
+
+// What `skein test` runs. Each test has a process of its own, so one that crashes does not stop the others.
+enum TestEvent { case Passed(int $test); case Ended(int $test); }
+function run_tests(array<string> $names, array<fn(): void> $tests, int $limit_ms = 60000) receives TestEvent {
+    $failed = 0;
+    foreach ($tests as $i => $test) {
+        $pid = spawn run_test($test, self(), $i);
+        monitor($pid, TestEvent::Ended($i));
+        $end = time_ms() + $limit_ms;
+        $passed = false;
+        $waits = true;
+        while ($waits) {
+            receive {
+                Passed($n) => { if ($n == $i) { $passed = true; } }
+                Ended($n) => { if ($n == $i) { $waits = false; } }
+                after max(0, $end - time_ms()) => {
+                    kill($pid);
+                    echo "stopped after $limit_ms ms\n";
+                    $waits = false;
+                }
+            }
+        }
+        echo $passed ? "ok    " : "FAIL  ", $names[$i], "\n";
+        if (!$passed) { $failed++; }
+    }
+    echo "\n", count($tests) - $failed, " passed, $failed failed\n";
+    exit($failed == 0 ? 0 : 1);
+}
+function run_test(fn(): void $test, Pid<TestEvent> $to, int $i) {
+    $test();
+    send($to, TestEvent::Passed($i));
+}
+
+// ---- Files and network ----
+
+// What lets a program reach the outside. Only `main` is given one, and it decides what it passes on: a function
+// that was not given a permission cannot get one.
+sealed struct System {
+    array<string> $args;
+    function files(): Files { return new Files(roots: "", write: true); }
+    function net(): Net { return new Net(hosts: null, listen: true); }
+    function env(string $name): ?string { return __env($name); }
+    // The next line of the input, or null at the end of it.
+    function read_line(): ?string { return __line(); }
+    // To start other programs. That allows everything which those can do.
+    function programs(): Programs { return new Programs(names: null); }
+    // Waits until the program gets one of these signals, and gives its name. From the first time on, they do not end
+    // the program any more. What comes while nobody waits is kept for the next one who does.
+    function wait_signal(array<string> $names = ["INT", "TERM"]): string {
+        $mask = 0;
+        foreach ($names as $n) { $mask = $mask | 1 << signal_number($n); }
+        if ($mask == 0) { panic("wait_signal() needs a signal to wait for"); }
+        $got = __signal($mask);
+        foreach ($names as $n) { if (signal_number($n) == $got) { return $n; } }
+        panic("another signal came");
+    }
+}
+function signal_number(string $name): int {
+    return match ($name) {
+        "HUP" => 1, "INT" => 2, "USR1" => 10, "USR2" => 12, "TERM" => 15, "WINCH" => 28,
+        default => panic("the signal can be INT, TERM, HUP, USR1, USR2 or WINCH, not $name"),
+    };
+}
+
+// To the error output, which is not mixed up with what `echo` writes.
+function error_log(string $line) { __stderr($line . "\n"); }
+function error_write(string $text) { __stderr($text); }
+
+struct Ran { int $code; string $out; string $err; }
+sealed struct Programs {
+    ?array<string> $names;
+    // A permission for these programs only, written in the same way as in `run()`.
+    function only(array<string> $names): Programs {
+        $now = $this->names;
+        return new Programs(names: $now == null ? $names : array_filter($names, fn($n) => in_array($n, $now)));
+    }
+    // Waits until it has ended. No shell looks at the arguments. The code is 128 and more if a signal ended it.
+    function run(string $name, array<string> $args = [], string $input = "", int $timeout_ms = 9000000000000): Result<Ran, string> {
+        $names = $this->names;
+        if ($names != null) { if (!in_array($name, $names)) { return Result::Err("this permission is not for $name"); } }
+        foreach ($args as $a) { if (str_contains($a, chr(0))) { return Result::Err("an argument cannot have a zero byte in it"); } }
+        $r = try file_result(__run($name, implode("", array_map(fn($a) => $a . chr(0), $args)), $input, $timeout_ms));
+        $line = strpos($r, "\n") ?? 0;
+        $space = strpos($r, " ") ?? 0;
+        $length = parse_int(substr($r, $space + 1, $line - $space - 1)) ?? 0;
+        return Result::Ok(new Ran(parse_int(substr($r, 0, $space)) ?? 0, substr($r, $line + 1, $length), substr($r, $line + 1 + $length, strlen($r))));
+    }
+}
+function system(): System {
+    array<string> $args = [];
+    $more = true;
+    while ($more) {
+        $a = __arg(count($args));
+        if ($a == null) { $more = false; } else { $args[] = $a; }
+    }
+    return new System(args: $args);
+}
+
+sealed struct Files {
+    string $roots;
+    bool $write;
+    // A permission for one directory only. Neither `..` nor a link leads out of it.
+    function within(string $dir): Files { return new Files(roots: $this->roots . $dir . chr(0), write: $this->write); }
+    function readonly(): Files { return new Files(roots: $this->roots, write: false); }
+    function read(string $path): Result<string, string> { return file_result(__fs(0, $this->roots, $path, "")); }
+    function write(string $path, string $data): Result<string, string> { return $this->change(1, $path, $data); }
+    function append(string $path, string $data): Result<string, string> { return $this->change(2, $path, $data); }
+    // To read or change parts of a file. `edit()` makes the file if it is not there.
+    function open(string $path): Result<File, string> { return opened(__open($this->roots, $path, false)); }
+    function edit(string $path): Result<File, string> {
+        if (!$this->write) { return Result::Err("this permission is only for reading"); }
+        return opened(__open($this->roots, $path, true));
+    }
+    function delete(string $path): Result<string, string> { return $this->change(4, $path, ""); }
+    function make_dir(string $path): Result<string, string> { return $this->change(5, $path, ""); }
+    function rename(string $from, string $to): Result<string, string> { return $this->change(7, $from, $to); }
+    function exists(string $path): bool { return __fs(6, $this->roots, $path, "") != null; }
+    function is_dir(string $path): bool { return (__fs(6, $this->roots, $path, "") ?? "") == "d"; }
+    function list(string $dir): Result<array<string>, string> {
+        $all = try file_result(__fs(3, $this->roots, $dir, ""));
+        array<string> $none = [];
+        return Result::Ok($all == "" ? $none : sort(explode("/", substr($all, 0, strlen($all) - 1))));
+    }
+    function change(int $op, string $path, string $data): Result<string, string> {
+        if (!$this->write) { return Result::Err("this permission is only for reading"); }
+        return file_result(__fs($op, $this->roots, $path, $data));
+    }
+}
+function opened(int $id): Result<File, string> { return $id == 0 ? Result::Err(__error()) : Result::Ok(new File(id: $id)); }
+function done(bool $ok): Result<bool, string> { return $ok ? Result::Ok(true) : Result::Err(__error()); }
+// Like a socket, it belongs to the process that opened it. Positions count bytes from 0.
+sealed struct File {
+    int $id;
+    // Gives less than `$length` at the end of the file, and nothing past it.
+    function read_at(int $position, int $length): Result<string, string> { return file_result(__read_at($this->id, $position, $length)); }
+    function write_at(int $position, string $data): Result<bool, string> { return done(__write_at($this->id, $position, $data)); }
+    function size(): Result<int, string> {
+        $n = __file($this->id, 0, 0);
+        return $n < 0 ? Result::Err(__error()) : Result::Ok($n);
+    }
+    function resize(int $size): Result<bool, string> { return done(__file($this->id, 1, $size) == 0); }
+    // Waits until the disk has everything, so that it is still there after the power fails.
+    function sync(): Result<bool, string> { return done(__file($this->id, 2, 0) == 0); }
+    function take(): bool { return __take($this->id); }
+    function close() { __close($this->id); }
+}
+function file_result(?string $r): Result<string, string> { return ok_or($r, __error()); }
+
+sealed struct Net {
+    ?array<string> $hosts;
+    bool $listen;
+    // A permission to connect to these only, written as `host:port`, and not to listen.
+    function only(array<string> $hosts): Net {
+        $now = $this->hosts;
+        return new Net(hosts: $now == null ? $hosts : array_filter($hosts, fn($h) => in_array($h, $now)), listen: false);
+    }
+    function connect(string $host, int $port, int $timeout_ms = 10000): Result<Socket, string> {
+        $hosts = $this->hosts;
+        if ($hosts != null) {
+            if (!in_array("$host:$port", $hosts)) { return Result::Err("this permission is not for $host:$port"); }
+        }
+        return socket_result(__connect($host, $port, $timeout_ms));
+    }
+    // An empty host stands for every address of this machine. Port 0 takes one that is free.
+    function listen(string $host, int $port): Result<Server, string> {
+        if (!$this->listen) { return Result::Err("this permission is not for listening"); }
+        $id = __listen($host, $port);
+        if ($id == 0) { return Result::Err(__error()); }
+        return Result::Ok(new Server(id: $id));
+    }
+}
+function socket_result(int $id): Result<Socket, string> {
+    if ($id == 0) { return Result::Err(__error()); }
+    return Result::Ok(new Socket(id: $id));
+}
+
+// A server or socket belongs to the process that opened it, and is closed when that ends. `take()` gives it to the
+// process that calls it.
+sealed struct Server {
+    int $id;
+    function accept(int $timeout_ms = 9000000000000): Result<Socket, string> { return socket_result(__accept($this->id, $timeout_ms)); }
+    function port(): int { return __port($this->id); }
+    function take(): bool { return __take($this->id); }
+    function close() { __close($this->id); }
+}
+sealed struct Socket {
+    int $id;
+    // What has come in, up to `$max` bytes. An empty string means that the other side has closed.
+    function read(int $max = 65536, int $timeout_ms = 30000): Result<string, string> { return file_result(__recv($this->id, $max, $timeout_ms)); }
+    function write(string $data, int $timeout_ms = 30000): Result<bool, string> {
+        if (__send($this->id, $data, $timeout_ms)) { return Result::Ok(true); }
+        return Result::Err(__error());
+    }
+    function take(): bool { return __take($this->id); }
+    function close() { __close($this->id); }
+}
+
+// How many processors the program uses.
+function cores(): int { return __cores(); }
+// Like `array_map()`, but done by all processors at once. `$f` gets a copy of the variables that it uses, as in a new
+// process, and if it crashes this does as well. Worth it from about a tenth of a millisecond of work on.
+function parallel_map<T, U>(array<T> $list, fn(T): U $f): array<U> { return __parallel($list, $f); }
+
+// The same for all numbers from `$from` up to and with `$to`, without an array for them.
+// `parallel_map(range($a, $b), $f)` does this as well.
+function parallel_range<U>(int $from, int $to, fn(int): U $f): array<U> {
+    if ($to < $from) { return []; }
+    return __parallel_range($from, $to - $from + 1, $f);
+}
+
+// What `async f($x)` gives: something that is still being worked out, in a process of its own.
+sealed struct Future<T> {
+    int $owner;
+    int $ref;
+    // The result, or null if it is not there after so many milliseconds. It can be waited for again then.
+    function wait(int $ms): ?T {
+        ?T $r = __await_for($this->owner, $this->ref, $ms);
+        return $r;
+    }
+    function done(): bool { return __task_done($this->owner, $this->ref); }
+    function cancel() { __task_cancel($this->owner, $this->ref); }
+}
+// `async f($x)` is short for `async(fn() => f($x))`.
+function async<T>(fn(): T $f): Future<T> {
+    Future<T> $r = new Future(owner: __pid(), ref: __async($f));
+    return $r;
+}
+// Waits for the result, which can be taken once. If it crashed, so does this.
+function await<T>(Future<T> $future): T {
+    T $r = __await($future->owner, $future->ref);
+    return $r;
+}
+function await_all<T>(array<Future<T>> $futures): array<T> {
+    array<T> $out = [];
+    foreach ($futures as $f) { $out[] = await($f); }
+    return $out;
+}
+
+// The lowest bits of a number, as a number of that type. Nothing of this crashes.
+function wrap_u8<T>(T $n): u8 { return __wrap($n); }
+function wrap_u16<T>(T $n): u16 { return __wrap($n); }
+function wrap_u32<T>(T $n): u32 { return __wrap($n); }
+function wrap_u64<T>(T $n): u64 { return __wrap($n); }
+function wrap_i8<T>(T $n): i8 { return __wrap($n); }
+function wrap_i16<T>(T $n): i16 { return __wrap($n); }
+function wrap_i32<T>(T $n): i32 { return __wrap($n); }
+function wrap_int<T>(T $n): int { return __wrap($n); }
+
+function str_to_bytes(string $text): array<u8> { return __bytes($text); }
+function bytes_to_str(array<u8> $bytes): string { return __string($bytes); }

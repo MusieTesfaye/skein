@@ -1,0 +1,2 @@
+extern "c" { function f(fn(i32): string $x); } // error: a function can only give numbers and bool to C
+function main() {}

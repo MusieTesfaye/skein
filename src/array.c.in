@@ -1,0 +1,54 @@
+
+struct @M { int64_t rc, len, cap; @T *d; };
+static @M *@M_new(Proc *p, int64_t cap) {
+  @M *a = rt_alloc(p, sizeof *a);
+  a->rc = 1; a->len = 0; a->cap = cap;
+  a->d = cap ? rt_alloc(p, rt_size(cap, sizeof(@T))) : NULL;
+  return a;
+}
+static inline void ret_@M(@M *a) { a->rc++; }
+static __attribute__((noinline)) void @M_free(Proc *p, @M *a) {
+  FAR_REL(@M, a)
+  for (int64_t i = 0; i < a->len; i++) rel_@E(p, a->d[i]);
+  if (a->cap) rt_free(p, a->d, a->cap * sizeof(@T));
+  rt_free(p, a, sizeof *a);
+}
+static inline void rel_@M(Proc *p, @M *a) { if (--a->rc == 0) @M_free(p, a); }
+static void enc_@M(Proc *p, @M *a) {
+  FAR_ENC(@M, a)
+  enc_int(p, a->len);
+  if (@PLAIN) { if (a->len) rt_put(p, a->d, a->len * sizeof(@T)); return; }
+  for (int64_t i = 0; i < a->len; i++) enc_@E(p, a->d[i]);
+}
+static @M *dec_@M(Proc *p) {
+  FAR_DEC(@M)
+  int64_t n = dec_int(p);
+  @M *a = @M_new(p, n);
+  if (@PLAIN) { if (n) rt_get(p, a->d, n * sizeof(@T)); a->len = n; return a; }
+  for (; a->len < n; a->len++) a->d[a->len] = dec_@E(p);
+  return a;
+}
+static NOINLINE @M *@M_copy(Proc *p, @M *a) {
+  @M *n = @M_new(p, a->len);
+  if (a->len) memcpy(n->d, a->d, a->len * sizeof(@T));
+  for (int64_t i = 0; i < a->len; i++) ret_@E(n->d[i]);
+  n->len = a->len;
+  a->rc--;
+  return n;
+}
+static bool eq_@M(Proc *p, @M *a, @M *b) {
+  if (a == b) return true;
+  if (a->len != b->len) return false;
+  FAR_EQ(@M, a, b)
+  for (int64_t i = 0; i < a->len; i++) if (!eq_@E(p, a->d[i], b->d[i])) return false;
+  return true;
+}
+static __attribute__((noinline)) void @M_grow(Proc *p, @M *a) {
+  int64_t cap = a->cap ? a->cap * 2 : 4;
+  a->d = rt_grow(p, a->d, a->len * sizeof(@T), a->cap * sizeof(@T), rt_size(cap, sizeof(@T)));
+  a->cap = cap;
+}
+static inline void @M_push(Proc *p, @M *a, @T v) {
+  if (unlikely(a->len == a->cap)) @M_grow(p, a);
+  a->d[a->len++] = v;
+}

@@ -1,0 +1,227 @@
+// Turns source text into tokens.
+
+struct Error { int $pos; string $msg; }
+function fail<T>(int $pos, string $msg): Result<T, Error> { return Result::Err(new Error($pos, $msg)); }
+
+enum Part {
+    case Lit(string $text);
+    // A range of the source that holds an interpolated expression.
+    case Code(int $from, int $to);
+}
+enum Tok {
+    case Int(int $v);
+    // One that only fits in a `u64`.
+    case Big(u64 $v);
+    case Float(float $v);
+    case Str(array<Part> $parts);
+    case Var(string $name);
+    case Id(string $name);
+    case Sym(string $s);
+    case Eof;
+}
+struct Token { Tok $tok; int $pos; }
+
+const SYMBOLS = " ... ?-> === !== +%= -%= *%= +% -% *% << => -> :: == != <= >= && || ?? ++ -- += -= *= /= %= .= |= &= ^= + - * / % . = < > ! ? : ; , ( ) [ ] { } & | ^ ~ \\ ";
+
+function is_digit(int $c): bool { return $c >= 48 && $c <= 57; }
+function is_upper(int $c): bool { return $c >= 65 && $c <= 90; }
+function is_letter(int $c): bool { return is_upper($c) || $c >= 97 && $c <= 122; }
+function ident_start(int $c): bool { return is_letter($c) || $c == 95; }
+function is_space(int $c): bool { return $c == 32 || $c >= 9 && $c <= 13 && $c != 11; }
+function ident_end(string $src, int $i, int $end): int {
+    while ($i < $end) {
+        $c = ord($src, $i);
+        if (!ident_start($c) && !is_digit($c)) { return $i; }
+        $i++;
+    }
+    return $i;
+}
+function digits_end(string $src, int $i, int $end): int {
+    while ($i < $end) {
+        $c = ord($src, $i);
+        if (!is_digit($c) && $c != 95) { return $i; }
+        $i++;
+    }
+    return $i;
+}
+// The byte there, or 0 after the end.
+function at(string $src, int $i, int $end): int { return $i < $end ? ord($src, $i) : 0; }
+function follows(string $src, int $i, int $end, string $what): bool {
+    $n = strlen($what);
+    return $i + $n <= $end && substr($src, $i, $n) == $what;
+}
+
+// The number that these digits stand for, or null if it does not fit in 64 bits.
+function whole_number(string $digits, int $base): ?Tok {
+    u64 $v = 0;
+    u64 $last = 18446744073709551615;
+    u64 $b = $base;
+    if ($digits == "") { return null; }
+    for ($i = 0; $i < strlen($digits); $i++) {
+        $c = ord($digits, $i);
+        $d = is_digit($c) ? $c - 48 : ($c | 32) - 87;
+        if ($d < 0 || $d >= $base) { return null; }
+        u64 $by = $d;
+        if ($v > intdiv($last - $by, $b)) { return null; }
+        $v = $v * $b + $by;
+    }
+    if ($v <= 9223372036854775807) { return Tok::Int(wrap_int($v)); }
+    return Tok::Big($v);
+}
+
+function lex(string $src, int $start, int $end): Result<array<Token>, Error> {
+    array<Token> $out = [];
+    $i = $start;
+    while ($i < $end) {
+        $c = ord($src, $i);
+        if (is_space($c)) { $i++; continue; }
+        $next = at($src, $i + 1, $end);
+        if ($c == 35 || $c == 47 && $next == 47) {
+            while ($i < $end && ord($src, $i) != 10) { $i++; }
+            continue;
+        }
+        $at = $i;
+        if ($c == 47 && $next == 42) {
+            $i += 2;
+            while (at($src, $i, $end) != 42 || at($src, $i + 1, $end) != 47) {
+                if ($i >= $end) { return fail($at, "this comment is never closed"); }
+                $i++;
+            }
+            $i += 2;
+            continue;
+        }
+        if ($c == 60 && follows($src, $i, $end, "<?php")) { return fail($i, "leave out `<?php`: a file holds only code"); }
+        if ($c == 36) {
+            if (!ident_start($next)) { return fail($i, "expected a variable name after `$`"); }
+            $i = ident_end($src, $i + 1, $end);
+            $out[] = new Token(Tok::Var(substr($src, $at + 1, $i - $at - 1)), $at);
+        } elseif (ident_start($c) || $c == 92 && ident_start($next)) {
+            // `Geo\area` and `\area` are one name.
+            $i = ident_end($src, $i + 1, $end);
+            while (at($src, $i, $end) == 92 && ident_start(at($src, $i + 1, $end))) { $i = ident_end($src, $i + 1, $end); }
+            $out[] = new Token(Tok::Id(substr($src, $at, $i - $at)), $at);
+        } elseif (is_digit($c)) {
+            $base = $c == 48 && ($next | 32) == 120 ? 16 : ($c == 48 && ($next | 32) == 98 ? 2 : 10);
+            if ($base != 10) {
+                $i = ident_end($src, $i + 2, $end);
+                $v = whole_number(str_replace("_", "", substr($src, $at + 2, $i - $at - 2)), $base);
+                if ($v == null) { return fail($at, "this is not a number that fits in 64 bits"); }
+                $out[] = new Token($v, $at);
+                continue;
+            }
+            $i = digits_end($src, $i, $end);
+            $float = false;
+            if (at($src, $i, $end) == 46 && is_digit(at($src, $i + 1, $end))) {
+                $float = true;
+                $i = digits_end($src, $i + 1, $end);
+            }
+            if ((at($src, $i, $end) | 32) == 101) {
+                $sign = at($src, $i + 1, $end) == 45 || at($src, $i + 1, $end) == 43 ? 1 : 0;
+                if (is_digit(at($src, $i + 1 + $sign, $end))) {
+                    $float = true;
+                    $i = digits_end($src, $i + 1 + $sign, $end);
+                }
+            }
+            $text = str_replace("_", "", substr($src, $at, $i - $at));
+            if ($float) {
+                $v = parse_float($text);
+                if ($v == null || $v > 1.7976931348623157e308) { return fail($at, "this number is too large for a float"); }
+                $out[] = new Token(Tok::Float($v), $at);
+            } else {
+                $v = whole_number($text, 10);
+                if ($v == null) { return fail($at, "this number does not fit in 64 bits"); }
+                $out[] = new Token($v, $at);
+            }
+        } elseif ($c == 39 || $c == 34) {
+            $parts = try string_parts($src, &$i, $end);
+            $out[] = new Token(Tok::Str($parts), $at);
+        } else {
+            $n = min(3, $end - $i);
+            while ($n > 0 && !(!str_contains(substr($src, $i, $n), " ") && str_contains(SYMBOLS, " " . substr($src, $i, $n) . " "))) { $n--; }
+            if ($n == 0) { return fail($i, "unexpected character `" . character($src, $i, $end) . "`"); }
+            $out[] = new Token(Tok::Sym(substr($src, $i, $n)), $at);
+            $i += $n;
+        }
+    }
+    $out[] = new Token(Tok::Eof, $end);
+    return Result::Ok($out);
+}
+// All bytes of one character in UTF-8.
+function character(string $src, int $i, int $end): string {
+    $n = 1;
+    while ($i + $n < $end && ord($src, $i + $n) >= 128 && ord($src, $i + $n) < 192) { $n++; }
+    return substr($src, $i, $n);
+}
+
+// `$i` is at the quote, and then behind the string.
+function string_parts(string $src, int &$i, int $end): Result<array<Part>, Error> {
+    $open = $i;
+    $quote = ord($src, $open);
+    array<Part> $parts = [];
+    $lit = "";
+    $i++;
+    while (true) {
+        if ($i >= $end) { return fail($open, "this string is never closed"); }
+        $c = ord($src, $i);
+        $next = at($src, $i + 1, $end);
+        if ($c == $quote) {
+            if ($lit != "") { $parts[] = Part::Lit($lit); }
+            $i++;
+            return Result::Ok($parts);
+        }
+        if ($c == 92) {
+            $escaped = escape($quote, $next);
+            $lit .= $escaped ?? "\\";
+            $i += $escaped == null ? 1 : 2;
+        } elseif ($quote == 34 && $c == 36 && ident_start($next)) {
+            if ($lit != "") { $parts[] = Part::Lit($lit); $lit = ""; }
+            $stop = ident_end($src, $i + 1, $end);
+            if (follows($src, $stop, $end, "->") && ident_start(at($src, $stop + 2, $end))) { $stop = ident_end($src, $stop + 2, $end); }
+            if (follows($src, $stop, $end, "?->") && ident_start(at($src, $stop + 3, $end))) {
+                return fail($i, 'write `{$name?->... ?? "..."}` with braces to use `?->` inside a string');
+            }
+            if (at($src, $stop, $end) == 91) { return fail($i, 'write `{$name[...]}` with braces to use an index inside a string'); }
+            $parts[] = Part::Code($i, $stop);
+            $i = $stop;
+        } elseif ($quote == 34 && $c == 123 && $next == 36) {
+            if ($lit != "") { $parts[] = Part::Lit($lit); $lit = ""; }
+            $from = $i + 1;
+            $depth = 0;
+            while (true) {
+                if ($i >= $end) { return fail($from - 1, "this `{` is never closed"); }
+                $c = ord($src, $i);
+                if ($c == 39 || $c == 34) {
+                    try string_parts($src, &$i, $end);
+                    continue;
+                }
+                if ($c == 123) { $depth++; }
+                if ($c == 125) { $depth--; }
+                $i++;
+                if ($depth == 0) { break; }
+            }
+            $parts[] = Part::Code($from, $i - 1);
+        } else {
+            $to = $i + 1;
+            while ($to < $end) {
+                $c = ord($src, $to);
+                if ($c == $quote || $c == 92 || $c == 36 || $c == 123) { break; }
+                $to++;
+            }
+            $lit .= substr($src, $i, $to - $i);
+            $i = $to;
+        }
+    }
+}
+function escape(int $quote, int $next): ?string {
+    if ($next == $quote || $next == 92) { return chr($next); }
+    if ($quote == 39) { return null; }
+    return match ($next) {
+        110 => "\n",
+        116 => "\t",
+        114 => "\r",
+        101 => "\e",
+        48 => "\0",
+        36 => "$",
+        default => null,
+    };
+}

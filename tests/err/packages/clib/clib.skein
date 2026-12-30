@@ -1,0 +1,2 @@
+namespace Clib;
+extern "c" { function abs(i32 $x): i32; }

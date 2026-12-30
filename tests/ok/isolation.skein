@@ -1,0 +1,27 @@
+// Every kind of crash ends only the process it is in.
+enum Msg { case Ended; }
+function forever(int $n): int { return forever($n + 1) + 1; }
+function bad(int $kind) {
+    $big = str_repeat("x", 100000);
+    array<int> $a = [1];
+    array<string, int> $m = [];
+    match ($kind) {
+        0 => { echo $a[1]; }
+        1 => { echo $a[-1]; }
+        2 => { echo $m["no"]; }
+        3 => { echo 9223372036854775807 + $a[0]; }
+        4 => { echo 1 % ($a[0] - 1); }
+        5 => { echo forever(0); }
+        6 => panic("on purpose"),
+        7 => { $a[5] = 1; }
+        8 => { echo intval(1e300); }
+        9 => { sleep_ms(-1); }
+        default => { echo 1 / ($a[0] - 1); }
+    }
+    echo "not reached $big\n";
+}
+function main() receives Msg {
+    for ($i = 0; $i < 110; $i++) { monitor(spawn bad($i % 11), Msg::Ended); }
+    for ($i = 0; $i < 110; $i++) { receive { Ended => {} after 10000 => panic("one did not end") } }
+    echo "still here\n"; // out: still here
+}

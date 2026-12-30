@@ -1,0 +1,689 @@
+// What the code generator knows about a program, and about types.
+//
+// How values are owned: an expression gives a `Val`. When `own` is set, whoever uses it has to pass the reference on or
+// drop it. Otherwise it borrows from a variable, which is safe because no expression can assign to a variable of the
+// function it is in: assignments are statements.
+import "ast.skein";
+import "names.skein";
+
+struct Val { string $c; Ty $ty; bool $own; }
+struct Local {
+    string $name;
+    string $c;
+    Ty $ty;
+    // A parameter with `&`: it belongs to the caller.
+    bool $lent;
+}
+struct Loop {
+    // How many scopes there were outside the loop's body.
+    int $depth;
+    int $id;
+    bool $breaks;
+}
+// The text of all files after one another. The standard library is the first.
+struct Source {
+    string $text;
+    // Where each file starts, and its name.
+    array<int> $starts;
+    array<string> $names;
+
+    // Where `std.skein` ends.
+    function std_end(): int { return count($this->starts) > 1 ? $this->starts[1] : strlen($this->text); }
+}
+struct Direct { int $param; int $id; }
+// A function that has to be written, with its name in C.
+struct Job {
+    string $name;
+    ?Ty $this;
+    Func $func;
+    // Which parameters are always the same function: their number, and that of the function.
+    array<Direct> $direct;
+    // How many functions like that call each other to get here. There is a limit, since each call can write a new one.
+    int $depth;
+}
+// An array in a variable that keeps its length in a loop. What C would otherwise read again in every round is in
+// variables of its own: the items, their number, and whether nothing else uses the array (0 if that is not known).
+struct Steady {
+    string $c;
+    string $d;
+    string $len;
+    string $only;
+    // How many items there is room for, if some are added in the loop. Then the length changes, but nowhere else.
+    ?string $cap;
+}
+// `$a[$i]` in a loop that changes neither, where the parts of that array are kept in variables from the first use on.
+struct Row { string $array; string $index; string $d; string $len; int $had; }
+struct RowItem { Row $row; Ty $ty; }
+// A struct that was looked up in a steady array and is still in that place.
+struct Item {
+    string $array;
+    string $index;
+    string $ptr;
+    // Nothing else uses it.
+    bool $only;
+}
+struct Limit { string $len; int $by; }
+
+// A loop that counts, for which there are two versions of its body: a careful one, and one that runs FAST_ROUNDS at a time
+// after it was looked at whether anything can go wrong in them. In that one no index is outside of its array, no sum gets too
+// large, and no other process waits for its turn, so nothing of this is looked at in it.
+//
+// The body is only written once. What is different is between marks: see `alt`.
+struct Fast {
+    // The variable that counts, in C.
+    string $var;
+    // What the body assigns to.
+    array<string, bool> $changed;
+    // Variables that only are there inside of it.
+    array<string> $inside;
+    // Lengths in C that the variable has to stay below, after this is added to it.
+    array<Limit> $limits;
+    // What has to be true before.
+    array<string> $needs;
+    // What to do before that.
+    string $before;
+    // The largest numbers that some variables can have, as a number of bits.
+    array<string, int> $bits;
+    // The ints from outside of the loop that it only ever adds something to.
+    array<string, bool> $totals;
+    // Sums whose size was looked at, and those where that is not enough.
+    array<string, bool> $sums;
+    array<string, bool> $bad;
+}
+function no_fast(): Fast { return new Fast("", [], [], [], [], "", [], [], [], []); }
+const FAST_ROUNDS = 1024;
+function alt(string $slow, string $fast): string { return chr(1) . $slow . chr(2) . $fast . chr(3); }
+// One of the two versions.
+function version(string $code, bool $fast): string {
+    $out = "";
+    $from = 0;
+    $n = strlen($code);
+    $wanted = true;
+    for ($i = 0; $i < $n; $i++) {
+        $c = ord($code, $i);
+        if ($c > 3 || $c == 0) { continue; }
+        if ($wanted) { $out .= substr($code, $from, $i - $from); }
+        $from = $i + 1;
+        $wanted = $c == 3 || ($c == 2) == $fast;
+    }
+    return $out . substr($code, $from, $n - $from);
+}
+
+struct Typed { string $c; Ty $ty; }
+struct Size { int $size; int $align; }
+struct Called { Ty $ty; array<Func> $methods; }
+
+struct Gen {
+    // Whether a loop with two versions is being written, and what is known about it.
+    bool $is_fast;
+    Fast $fast;
+    // Where the lines start, and in which files.
+    array<int> $lines;
+    array<int> $files;
+    int $std_end;
+    array<Unit> $units;
+    // Whether there is any `&$x`.
+    bool $muts;
+    array<string, Func> $funcs;
+    array<string, Struct> $structs;
+    // Those that are values in C, once all of them are known: see FLAT.
+    array<string, Struct> $plain;
+    array<string, Size> $sizes;
+    array<string, Enum> $enums;
+    array<string, Interface> $interfaces;
+    // The types that are used as an interface, for each by its name in C, and the methods that are called that way.
+    array<string, array<Ty>> $impls;
+    array<string, Called> $called;
+    array<string, Expr> $consts;
+    // The type parameters that may be used in the declaration that is being checked.
+    array<string> $generics;
+    // What they have to implement.
+    array<string, array<Ty>> $bounds;
+    array<Job> $jobs;
+    array<string, bool> $asked;
+    // Closures that were written on the way.
+    string $protos;
+    string $code;
+    // Every type that is used, by its name in C.
+    array<Typed> $types;
+    array<string, bool> $seen;
+    array<string, int> $literals;
+    array<string, Func> $spawned;
+    string $data;
+    string $out;
+    // What was written before the code that is written apart: see `aside_in`.
+    array<string> $outs;
+    int $n;
+    // Of the function that is being written:
+    Ty $ret;
+    ?Ty $receives;
+    array<array<Local>> $scopes;
+    array<Loop> $loops;
+    // Nullable variables, by name in C, that are known not to be null here.
+    array<string, bool> $known;
+    array<Steady> $steady;
+    array<Row> $rows;
+    array<Item> $items;
+    // Texts of one byte, by name in C, and where that byte is as a number.
+    array<string, string> $chars;
+    // Variables, by name in C, that hold a function which is known, so that calling it needs no pointer.
+    array<string, int> $direct;
+    int $depth;
+    // The functions as values that were made, by the variable in C that they are in.
+    array<string, int> $made;
+    // In a statement where a call changes a variable while values that were read before it still wait to be used. All
+    // of them are kept apart then.
+    bool $guard;
+    // The functions that are written, and whether something else than `spawn` starts processes.
+    array<FuncCode> $written;
+    bool $tasks;
+
+    // ---- Types ----
+
+    function flat_size(Ty $t, array<string> $inside): ?Size {
+        match ($t) {
+            Bool => return new Size(1, 1),
+            Num($bits, $sign) => return new Size(intdiv($bits, 8), intdiv($bits, 8)),
+            F32 => return new Size(4, 4),
+            Int => return new Size(8, 8),
+            Float => return new Size(8, 8),
+            Ty::Pid($x) => return new Size(8, 8),
+            Opt($t) => {
+                $s = $this->flat_size($t, $inside);
+                if ($s == null) { return null; }
+                return new Size($s->size + $s->align, $s->align);
+            }
+            Named($n, $a) => {
+                if (count($a) == 0) {
+                    $known = $this->sizes[$n] ?? null;
+                    if ($known != null) { if ($known->size == 0) { return null; } return $known; }
+                }
+                $s = $this->plain[$n] ?? null;
+                if ($s == null) { return null; }
+                if ($s->handle != null || $s->sealed || count($s->fields) == 0) { return null; }
+                // One that holds itself is a block of memory.
+                $m = mangle($t);
+                if (in_array($m, $inside)) { return null; }
+                $all = array_merge($inside, [$m]);
+                $types = zip_types($s->generics, $a);
+                $size = 0;
+                $align = 1;
+                foreach ($s->fields as $f) {
+                    $x = $this->flat_size(count($a) == 0 ? $f->ty : subst($f->ty, $types), $all);
+                    if ($x == null) { return null; }
+                    $size = next_multiple($size, $x->align) + $x->size;
+                    $align = max($align, $x->align);
+                }
+                $size = next_multiple($size, $align);
+                if ($size > FLAT) { return null; }
+                return new Size($size, $align);
+            }
+            default => return null,
+        }
+    }
+    // Whether a value of this is a pointer that is counted.
+    function heap(Ty $t): bool {
+        return match ($t) {
+            Str => true,
+            Arr($x) => true,
+            Map($k, $v) => true,
+            Fn($p, $r) => true,
+            Opt($t) => $this->heap($t),
+            Named($n, $a) => $this->flat_size($t, []) == null,
+            default => false,
+        };
+    }
+    // How C gets to the fields of a struct.
+    function dot(Ty $t): string { return $this->heap($t) ? "->" : "."; }
+    function c_type(Ty $t): string {
+        return match ($t) {
+            Num($bits, $sign) => $sign ? "int{$bits}_t" : "uint{$bits}_t",
+            F32 => "float",
+            Int => "int64_t",
+            Float => "double",
+            Bool => "bool",
+            Str => "Str *",
+            Ty::Pid($x) => "uint64_t",
+            Ref($t) => $this->c_type($t) . " *",
+            Opt($e) => $this->heap($e) ? $this->c_type($e) : mangle($t),
+            Void => "void",
+            Never => "void",
+            Null => "void",
+            Fn($p, $r) => "clo *",
+            Named($n, $a) => $this->heap($t) ? mangle($t) . " *" : mangle($t),
+            default => mangle($t) . " *",
+        };
+    }
+    function present(Ty $inner, string $c): string { return $this->heap($inner) ? "($c != NULL)" : "$c.has"; }
+
+    // The struct behind a type, with the type parameters of its fields filled in. For methods there is `methods_of`.
+    function struct_of(Ty $t): ?Struct {
+        match ($t) {
+            Named($n, $a) => {
+                $s = $this->structs[$n] ?? null;
+                if ($s == null) { return null; }
+                if (count($a) == 0) { return $s; }
+                $m = zip_types($s->generics, $a);
+                return $s with {
+                    fields: array_map(fn($f) => new Param(subst($f->ty, $m), $f->name), $s->fields), implements: array_map(fn($t) => subst($t, $m), $s->implements),
+                };
+            }
+            default => return null,
+        }
+    }
+    function is_struct(Ty $t): bool { return match ($t) { Named($n, $a) => isset($this->structs[$n]), default => false }; }
+    // Whether it is a pointer that came from C.
+    function is_handle(Ty $t): bool {
+        $n = match ($t) { Named($n, $a) => $n, default => "" };
+        $s = $this->structs[$n] ?? null;
+        return $s != null ? $s->handle != null : false;
+    }
+    function is_enum(Ty $t): bool { return match ($t) { Named($n, $a) => isset($this->enums[$n]), default => false }; }
+    function is_interface(Ty $t): bool { return match ($t) { Named($n, $a) => isset($this->interfaces[$n]), default => false }; }
+    // The enum behind a type, in the same way.
+    function enum_of(Ty $t): ?Enum {
+        match ($t) {
+            Named($n, $a) => {
+                $e = $this->enums[$n] ?? null;
+                if ($e == null) { return null; }
+                if (count($a) == 0) { return $e; }
+                $m = zip_types($e->generics, $a);
+                return $e with {
+                    cases: array_map(fn($c) => new Case($c->name, array_map(fn($f) => new Param(subst($f->ty, $m), $f->name), $c->fields)), $e->cases),
+                    implements: array_map(fn($t) => subst($t, $m), $e->implements),
+                };
+            }
+            default => return null,
+        }
+    }
+    // The interface behind a type, with its type parameters filled in.
+    function interface_of(Ty $t): ?Interface {
+        match ($t) {
+            Named($n, $a) => {
+                $i = $this->interfaces[$n] ?? null;
+                if ($i == null) { return null; }
+                if (count($a) == 0 || count($a) != count($i->generics)) { return $i; }
+                $m = zip_types($i->generics, $a);
+                return $i with { extends: array_map(fn($t) => subst($t, $m), $i->extends), methods: array_map(fn($f) => subst_func($f, $m), $i->methods) };
+            }
+            default => return null,
+        }
+    }
+    // The method of a struct or an enum with this name.
+    function method_of(Ty $t, string $name): ?Func {
+        match ($t) {
+            Named($n, $a) => {
+                $s = $this->structs[$n] ?? null;
+                $e = $this->enums[$n] ?? null;
+                array<Func> $all = [];
+                array<string> $generics = [];
+                if ($s != null) { $all = $s->methods; $generics = $s->generics; }
+                elseif ($e != null) { $all = $e->methods; $generics = $e->generics; }
+                foreach ($all as $f) { if ($f->name == $name) { return count($a) == 0 ? $f : subst_func($f, zip_types($generics, $a)); } }
+                return null;
+            }
+            default => return null,
+        }
+    }
+    // The cases of an enum, or the types that are behind an interface, which look the same in C.
+    function cases_of(Ty $t): array<Case> {
+        $e = $this->enum_of($t);
+        if ($e != null) { return $e->cases; }
+        array<Case> $out = [];
+        foreach ($this->impls[mangle($t)] ?? [] as $i => $t) { $out[] = new Case("$i", [new Param($t, "")]); }
+        return $out;
+    }
+    function is_type(string $name): bool { return isset($this->structs[$name]) || isset($this->enums[$name]) || isset($this->interfaces[$name]); }
+    // Whether a type has this interface.
+    function has(Ty $t, Ty $interface): bool {
+        if ($t == $interface) { return true; }
+        match ($t) {
+            Named($n, $a) => {
+                if (isset($this->bounds[$n])) {
+                    foreach ($this->bounds[$n] as $b) {
+                        if ($b == $interface) { return true; }
+                        $i = $this->interface_of($b);
+                        if ($i != null) { if (in_array($interface, $i->extends)) { return true; } }
+                    }
+                    return false;
+                }
+            }
+            default => {}
+        }
+        return in_array($interface, $this->implements($t));
+    }
+    function implements(Ty $t): array<Ty> {
+        $s = $this->struct_of($t);
+        if ($s != null) { return $s->implements; }
+        $i = $this->interface_of($t);
+        if ($i != null) { return $i->extends; }
+        $e = $this->enum_of($t);
+        return $e != null ? $e->implements : [];
+    }
+
+    // ---- Where things are ----
+
+    // The line, with the number of the file in the upper bits. The runtime takes them apart.
+    function line(int $pos): int {
+        $file = max(up_to($this->files, $pos), 1) - 1;
+        $start = $file < count($this->files) ? $this->files[$file] : 0;
+        return $file << 20 | min(up_to($this->lines, $pos) - up_to($this->lines, $start) + 1, 1048575);
+    }
+    function local(string $name): ?Local {
+        for ($i = count($this->scopes) - 1; $i >= 0; $i--) {
+            $s = $this->scopes[$i];
+            for ($k = count($s) - 1; $k >= 0; $k--) { if ($s[$k]->name == $name) { return $s[$k]; } }
+        }
+        return null;
+    }
+    // The name in C of a variable with this type.
+    function local_int(string $name): ?string {
+        $l = $this->local($name);
+        return $l != null ? ($l->ty == Ty::Int ? $l->c : null) : null;
+    }
+    function find_steady(string $c): ?Steady { return array_find($this->steady, fn($s) => $s->c == $c); }
+    function steady_of(Expr $e): ?Steady {
+        $n = var_of($e);
+        if ($n == null) { return null; }
+        $l = $this->local($n);
+        if ($l == null) { return null; }
+        return $this->find_steady($l->c);
+    }
+    // The name in C. A program can have a function of its own with the name of one in the standard library, which
+    // keeps using the one it had.
+    function function_name(Func $f): string { return ($f->pos < $this->std_end ? "l_" : "f_") . in_c($f->name); }
+    function find(string $name, int $pos): Result<Func, Error> {
+        // With `\` in front it is the one in the standard library, although the program has one too.
+        $std = str_starts_with($name, "\\");
+        $f = $pos >= $this->std_end && !$std ? $this->funcs["f_" . in_c($name)] ?? null : null;
+        if ($f == null) { $f = $this->funcs["l_" . ($std ? substr($name, 1, strlen($name)) : $name)] ?? null; }
+        if ($f != null) {
+            if ($f->private && str_contains($f->name, "::") && !visible($this->units, $f->pos, $pos)) {
+                return fail($pos, "`$name()` is private to " . owner($this->units, $f->pos));
+            }
+            return Result::Ok($f);
+        }
+        $cut = strpos($name, "::");
+        if ($cut != null) {
+            $of = substr($name, 0, $cut);
+            $method = substr($name, $cut + 2, strlen($name));
+            if ($this->method_of(Ty::Named($of, []), $method) != null) {
+                return fail($pos, "`$method()` is not static: it needs a value of the type `$of`, as in `\$x->$method()`");
+            }
+        }
+        return fail($pos, "there is no function `$name()`");
+    }
+}
+// How many of these numbers, which go up, are not larger than this one.
+function up_to(array<int> $all, int $n): int {
+    $lo = 0;
+    $hi = count($all);
+    while ($lo < $hi) {
+        $mid = intdiv($lo + $hi, 2);
+        if ($all[$mid] <= $n) { $lo = $mid + 1; } else { $hi = $mid; }
+    }
+    return $lo;
+}
+function next_multiple(int $n, int $of): int { return intdiv($n + $of - 1, $of) * $of; }
+function zip_types(array<string> $names, array<Ty> $types): array<string, Ty> {
+    array<string, Ty> $m = [];
+    foreach ($names as $i => $n) { if ($i < count($types)) { $m[$n] = $types[$i]; } }
+    return $m;
+}
+// A declaration with its own type parameters.
+function whole_type(string $name, array<string> $generics): Ty { return Ty::Named($name, array_map(fn($g) => Ty::Named($g, []), $generics)); }
+
+// Structs up to this many bytes that hold nothing but numbers and the like are values in C, as an int is: they need no
+// memory of their own, and an array has them one after another. Nobody can tell, since values are never shared.
+const FLAT = 64;
+const U64 = Ty::Num(64, false);
+const SYSTEM = Ty::Named("System", []);
+
+// A full name as a part of one in C.
+function in_c(string $name): string {
+    if (!str_contains($name, "\\") && !str_contains($name, "::")) { return $name; }
+    return str_replace("::", "\$S", str_replace("\\", "\$N", $name));
+}
+// Any type of whole numbers.
+function is_whole(Ty $t): bool { return match ($t) { Int => true, Num($b, $s) => true, default => false }; }
+function is_number(Ty $t): bool { return is_whole($t) || $t == Ty::Float || $t == Ty::F32; }
+function is_opt(Ty $t): bool { return match ($t) { Opt($x) => true, default => false }; }
+// What is in it if it is not null.
+function inner(Ty $t): Ty { return match ($t) { Opt($x) => $x, default => $t }; }
+// The type of the items of a list.
+function item_type(Ty $t): ?Ty { return match ($t) { Arr($x) => $x, default => null }; }
+// The type that a value of this one is calculated with.
+function wide(Ty $t): Ty {
+    return match ($t) { Num($bits, $sign) => $bits < 64 ? Ty::Int : $t, F32 => Ty::Float, default => $t };
+}
+// A number that is written in the program: an int, or one that is too large for that as the same bits.
+struct Whole {
+    int $n;
+    bool $big;
+    function text(): string { return $this->big ? "" . wrap_u64($this->n) : "$this->n"; }
+}
+function literal_of(Val $v): ?Whole {
+    $c = $v->c;
+    if (!str_ends_with($c, ")")) { return null; }
+    $big = str_starts_with($c, "UINT64_C(");
+    if (!$big && !str_starts_with($c, "INT64_C(")) { return null; }
+    $from = $big ? 9 : 8;
+    $text = substr($c, $from, strlen($c) - $from - 1);
+    $n = parse_int($text);
+    if ($n != null) { return new Whole($n, false); }
+    if (!$big) { return null; }
+    u64 $all = 0;
+    for ($i = 0; $i < strlen($text); $i++) {
+        $d = ord($text, $i) - 48;
+        if ($d < 0 || $d > 9) { return null; }
+        $all = $all *% wrap_u64(10) +% wrap_u64($d);
+    }
+    return new Whole(wrap_int($all), true);
+}
+function holds(Ty $t, Whole $n): bool {
+    return match ($t) {
+        Int => !$n->big,
+        Num($bits, $sign) => $bits == 64 ? $n->big || $n->n >= 0
+            : !$n->big && ($sign ? $n->n >= -(1 << ($bits - 1)) && $n->n < 1 << ($bits - 1) : $n->n >= 0 && $n->n < 1 << $bits),
+        default => false,
+    };
+}
+function covers(Ty $t, Val $v): bool {
+    if ($t == $v->ty) { return true; }
+    $n = literal_of($v);
+    if ($n != null) { return holds($t, $n); }
+    return match ($t) {
+        Num($n, $x) => match ($v->ty) { Num($m, $y) => $n > $m && ($x || !$y), default => false },
+        Int => match ($v->ty) { Num($m, $y) => $m < 64, default => false },
+        default => false,
+    };
+}
+// The one of two types of whole numbers that has all numbers of the other, with a number that is written out counting as
+// any that has it.
+function larger(Val $a, Val $b): ?Ty {
+    // `$small + 1` stays with the type of the variable.
+    if (literal_of($a) == null && covers($a->ty, $b)) { return $a->ty; }
+    if (covers($b->ty, $a)) { return $b->ty; }
+    return covers($a->ty, $b) ? $a->ty : null;
+}
+
+function mangle(Ty $t): string {
+    return match ($t) {
+        Num($bits, $sign) => $sign ? "i$bits" : "u$bits",
+        F32 => "f32",
+        Int => "int",
+        Float => "float",
+        Bool => "bool",
+        Str => "string",
+        Ty::Pid($x) => "pid",
+        Ref($t) => "ref_" . mangle($t),
+        Arr($t) => "arr_" . mangle($t),
+        Map($k, $v) => "map_" . mangle($k) . "_" . mangle($v),
+        Opt($t) => "opt_" . mangle($t),
+        // `$` cannot be in a name, so what is built from this never clashes with another type.
+        Named($n, $a) => count($a) == 0 ? "N_" . in_c($n) . "\$" : "N_" . in_c($n) . "\$L" . implode("\$C", array_map(mangle(...), $a)) . "\$R",
+        Fn($p, $r) => "clo",
+        default => "void",
+    };
+}
+function show(Ty $t): string {
+    return match ($t) {
+        Num($bits, $sign) => mangle($t),
+        F32 => "f32",
+        Int => "int",
+        Float => "float",
+        Bool => "bool",
+        Str => "string",
+        Void => "void",
+        Null => "null",
+        Never => "never",
+        Arr($t) => "array<" . show($t) . ">",
+        Map($k, $v) => "array<" . show($k) . ", " . show($v) . ">",
+        Opt($t) => "?" . show($t),
+        Ty::Pid($t) => "Pid<" . show($t) . ">",
+        Ref($t) => "&" . show($t),
+        Named($n, $a) => count($a) == 0 ? explode("'", $n)[0] : ($n == "__Wide" ? show($a[0]) : "$n<" . show_all($a) . ">"),
+        Fn($p, $r) => "fn(" . show_all($p) . "): " . show($r),
+    };
+}
+function show_all(array<Ty> $all): string { return implode(", ", array_map(show(...), $all)); }
+function names_of(array<Param> $f): string { return implode(", ", array_map(fn($p) => show($p->ty) . " \$$p->name", $f)); }
+// Like `mangle`, but it also tells apart types that look the same in C.
+function exact(Ty $t): string {
+    return match ($t) {
+        Ty::Pid($t) => "pid\$L" . exact($t) . "\$R",
+        Fn($p, $r) => "fn\$L" . implode("\$C", array_map(exact(...), $p)) . "\$R" . exact($r),
+        Arr($t) => "arr_" . exact($t),
+        Map($k, $v) => "map_" . exact($k) . "_" . exact($v),
+        Opt($t) => "opt_" . exact($t),
+        Named($n, $a) => "N_" . in_c($n) . "\$L" . implode("\$C", array_map(exact(...), $a)) . "\$R",
+        default => mangle($t),
+    };
+}
+
+// ---- Writing ----
+
+function put(Gen &$g, string $s) { $g->out .= $s; $g->out .= "\n"; }
+function new_id(Gen &$g): int { $g->n++; return $g->n; }
+// Notes that a type is used, so that the code for it gets written.
+function reg(Gen &$g, Ty $t) {
+    match ($t) {
+        Arr($e) => { if (is_new(&$g, $t)) { reg(&$g, $e); add_type(&$g, $t); } }
+        Opt($e) => { if (is_new(&$g, $t)) { reg(&$g, $e); add_type(&$g, $t); } }
+        Map($k, $v) => { if (is_new(&$g, $t)) { reg(&$g, $k); reg(&$g, $v); add_type(&$g, $t); } }
+        Named($n, $a) => {
+            if (!is_new(&$g, $t)) { return; }
+            $s = $g->struct_of($t);
+            if ($s != null) { foreach ($s->fields as $f) { reg(&$g, $f->ty); } }
+            else { foreach ($g->cases_of($t) as $c) { foreach ($c->fields as $f) { reg(&$g, $f->ty); } } }
+            add_type(&$g, $t);
+        }
+        Ref($t) => { reg(&$g, $t); }
+        default => {}
+    }
+}
+function is_new(Gen &$g, Ty $t): bool {
+    $m = mangle($t);
+    if (isset($g->seen[$m])) { return false; }
+    $g->seen[$m] = true;
+    return true;
+}
+function add_type(Gen &$g, Ty $t) { $g->types[] = new Typed(mangle($t), $t); }
+function cty(Gen &$g, Ty $t): string { reg(&$g, $t); return $g->c_type($t); }
+function tmp(Gen &$g, Ty $ty, string $code): string {
+    $t = "t" . new_id(&$g);
+    $c = cty(&$g, $ty);
+    put(&$g, "$c $t = $code;");
+    return $t;
+}
+function val(Gen &$g, Ty $ty, string $code): Val {
+    $t = tmp(&$g, $ty, $code);
+    return new Val($t, $ty, $g->heap($ty));
+}
+// What stands in the program itself is never freed, so nobody has to count it.
+function is_fixed(Val $v): bool { return str_starts_with($v->c, "((Str *)&l") || str_starts_with($v->c, "(&N_"); }
+function own_val(Gen &$g, Val $v): string {
+    if (!$v->own && $g->heap($v->ty) && !is_fixed($v)) { put(&$g, "ret_" . mangle($v->ty) . "($v->c);"); }
+    return $v->c;
+}
+function drop_val(Gen &$g, Val $v) { if ($v->own && $g->heap($v->ty)) { put(&$g, "rel_" . mangle($v->ty) . "(p, $v->c);"); } }
+
+// What is written from here on is kept apart, until `aside_out` gives it, to be placed later. What this gives goes there.
+function aside_in(Gen &$g): array<Item> {
+    $g->outs[] = $g->out;
+    $g->out = "";
+    return $g->items;
+}
+function aside_out(Gen &$g, array<Item> $before): string {
+    $code = $g->out;
+    $n = count($g->outs) - 1;
+    $g->out = $g->outs[$n];
+    $g->outs = array_slice($g->outs, 0, $n);
+    apart_out(&$g, $before);
+    return $code;
+}
+// After code that may not run, with the items that there were before it: what it found out about them does not count, only
+// what it undid.
+function apart_out(Gen &$g, array<Item> $before) {
+    array<Item> $all = [];
+    foreach ($before as $i) {
+        foreach ($g->items as $n) { if ($n->ptr == $i->ptr) { $all[] = $i with { only: $i->only && $n->only }; break; } }
+    }
+    $g->items = $all;
+}
+function literal(Gen &$g, string $s): Val {
+    $i = $g->literals[$s] ?? -1;
+    if ($i < 0) {
+        $i = count($g->literals);
+        $g->literals[$s] = $i;
+        $n = strlen($s);
+        $g->data .= "static const struct { int64_t rc, len, cap; char d[" . ($n + 1) . "]; } l$i = { -1, $n, $n, { ";
+        for ($k = 0; $k < $n; $k++) { $g->data .= ord($s, $k) . ","; }
+        $g->data .= "0 } };\n";
+    }
+    return new Val("((Str *)&l$i)", Ty::Str, false);
+}
+
+function add_job(Gen &$g, Job $job) {
+    if (isset($g->asked[$job->name])) { return; }
+    $g->asked[$job->name] = true;
+    $g->jobs[] = $job;
+}
+function need_direct(Gen &$g, string $name, Func $f, array<Direct> $direct) { add_job(&$g, new Job($name, null, $f, $direct, $g->depth + 1)); }
+function need_func(Gen &$g, string $name, Func $f, ?Ty $this_) { add_job(&$g, new Job($name, $this_, $f, [], 0)); }
+// The number that stands for `$t` in a value of the type `$interface`.
+function case_number(Gen &$g, Ty $interface, Ty $t): int {
+    reg(&$g, $interface);
+    reg(&$g, $t);
+    $m = mangle($interface);
+    $all = $g->impls[$m] ?? [];
+    $i = array_search($t, $all);
+    if ($i != null) { return $i; }
+    $i = count($all);
+    $all[] = $t;
+    $g->impls[$m] = $all;
+    $c = $g->called[$m] ?? null;
+    if ($c != null) { foreach ($c->methods as $f) { need_method(&$g, $t, $f->name); } }
+    return $i;
+}
+// Asks for a method of a type to be compiled, and gives its name in C.
+function need_method(Gen &$g, Ty $t, string $name): string {
+    $m = mangle($t);
+    $i = $g->interface_of($t);
+    if ($i != null) {
+        $c = $g->called[$m] ?? new Called($t, []);
+        if (!array_any($c->methods, fn($f) => $f->name == $name)) {
+            $f = array_find($i->methods, fn($f) => $f->name == $name);
+            if ($f != null) { $c->methods[] = $f; }
+            $g->called[$m] = $c;
+            foreach ($g->impls[$m] ?? [] as $x) { need_method(&$g, $x, $name); }
+        }
+        return "d_$m\$$name";
+    }
+    $c = "m_$m\$$name";
+    if (isset($g->asked[$c])) { return $c; }
+    $f = $g->method_of($t, $name);
+    if ($f == null) { panic("no method $name"); }
+    need_func(&$g, $c, $f, $t);
+    return $c;
+}

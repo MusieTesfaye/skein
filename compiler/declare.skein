@@ -1,0 +1,548 @@
+// Checks the declarations of a program, and gets them ready for the code generator.
+import "types.skein";
+
+const RUNTIME = embed("../src/runtime.c");
+
+// A type parameter of the standard library. No program can have a type with this name.
+function std_generic(string $g): string { return "$g'"; }
+
+function twice(int $pos, string $name): Result<bool, Error> { return fail($pos, "`$name` is declared twice, or is in the standard library"); }
+// Fills in types in a method, which keeps its own type parameters, so that they can be reported.
+function subst_method(Func $f, array<string, Ty> $m): Func { return subst_func($f, $m) with { generics: $f->generics }; }
+function subst_all(array<Ty> $all, array<string, Ty> $m): array<Ty> { return array_map(fn($t) => subst($t, $m), $all); }
+function subst_params(array<Param> $all, array<string, Ty> $m): array<Param> { return array_map(fn($p) => new Param(subst($p->ty, $m), $p->name), $all); }
+// The type parameters of something in the standard library get names of their own.
+function std_types(Gen $g, array<string> $generics, int $pos): array<string, Ty> {
+    array<string, Ty> $m = [];
+    if ($pos < $g->std_end) { foreach ($generics as $x) { $m[$x] = Ty::Named(std_generic($x), []); } }
+    return $m;
+}
+function std_names(Gen $g, array<string> $generics, int $pos): array<string> { return $pos < $g->std_end ? array_map(std_generic(...), $generics) : $generics; }
+
+struct Methods { array<Ty> $implements; array<Func> $methods; }
+
+function declare_all(Gen &$g, Program $prog, string $start): Result<bool, Error> {
+    $g->units = $prog->units;
+    foreach ($prog->consts as $c) {
+        if (isset($g->consts[$c->name])) { return fail($c->pos, "`$c->name` is declared twice"); }
+        $g->consts[$c->name] = $c->value;
+    }
+    array<Interface> $interfaces = [];
+    foreach ($prog->interfaces as $i) {
+        $m = std_types($g, $i->generics, $i->pos);
+        $interfaces[] = $i with {
+            generics: std_names($g, $i->generics, $i->pos), bounds: array_map(fn($b) => subst_all($b, $m), $i->bounds),
+            extends: subst_all($i->extends, $m), methods: array_map(fn($f) => subst_method($f, $m), $i->methods),
+        };
+    }
+    try declare_interfaces(&$g, $interfaces);
+    // Static methods are functions, with a name such as `Point::origin`.
+    array<Func> $fixed = [];
+    array<Struct> $structs = [];
+    foreach ($prog->structs as $s) {
+        $m = std_types($g, $s->generics, $s->pos);
+        $s->generics = std_names($g, $s->generics, $s->pos);
+        $self = whole_type($s->name, $s->generics);
+        $m["self"] = $self;
+        $s->fields = subst_params($s->fields, $m);
+        $s->bounds = array_map(fn($b) => subst_all($b, $m), $s->bounds);
+        $all = array_map(fn($f) => subst_method($f, $m), $s->methods);
+        $own = try lift($s->name, $s->generics, $s->bounds, $all, &$fixed);
+        $r = try inherit($g, $s->name, $s->pos, subst_all($s->implements, $m), $own, $self);
+        $s->implements = $r->implements;
+        $s->methods = $r->methods;
+        $structs[] = $s;
+    }
+    array<Enum> $enums = [];
+    foreach ($prog->enums as $e) {
+        $m = std_types($g, $e->generics, $e->pos);
+        $e->generics = std_names($g, $e->generics, $e->pos);
+        $self = whole_type($e->name, $e->generics);
+        $m["self"] = $self;
+        $e->bounds = array_map(fn($b) => subst_all($b, $m), $e->bounds);
+        $all = array_map(fn($f) => subst_method($f, $m), $e->methods);
+        $own = try lift($e->name, $e->generics, $e->bounds, $all, &$fixed);
+        $r = try inherit($g, $e->name, $e->pos, subst_all($e->implements, $m), $own, $self);
+        $e->implements = $r->implements;
+        $e->methods = $r->methods;
+        $e->cases = array_map(fn($c) => new Case($c->name, subst_params($c->fields, $m)), $e->cases);
+        $enums[] = $e;
+    }
+    array<Func> $funcs = [];
+    foreach ($prog->funcs as $f) {
+        $m = std_types($g, $f->generics, $f->pos);
+        $funcs[] = subst_func($f, $m) with { generics: std_names($g, $f->generics, $f->pos), bounds: array_map(fn($b) => subst_all($b, $m), $f->bounds) };
+    }
+    foreach ($fixed as $f) { $funcs[] = $f; }
+    foreach ($structs as $s) {
+        if (isset($g->interfaces[$s->name]) || isset($g->structs[$s->name])) { try twice($s->pos, $s->name); }
+        $g->structs[$s->name] = $s;
+    }
+    foreach ($enums as $e) {
+        if (isset($g->interfaces[$e->name]) || isset($g->structs[$e->name]) || isset($g->enums[$e->name])) { try twice($e->pos, $e->name); }
+        $g->enums[$e->name] = $e;
+    }
+    foreach ($funcs as $f) {
+        if (is_builtin($f->name) || str_starts_with(last($f->name), "__")) { return fail($f->pos, "`$f->name()` is built in, so choose another name"); }
+        $name = $g->function_name($f);
+        if (isset($g->funcs[$name])) { return fail($f->pos, "`$f->name()` is declared twice"); }
+        $g->funcs[$name] = $f;
+        try within(&$g, $f->generics, $f->bounds, $f->pos);
+        try signature($g, $f);
+    }
+    foreach ($structs as $s) { try free_names($g, $s->generics, $s->pos); }
+    foreach ($enums as $e) { try free_names($g, $e->generics, $e->pos); }
+    foreach ($structs as $s) {
+        try within(&$g, $s->generics, $s->bounds, $s->pos);
+        array<string, bool> $names = [];
+        foreach ($s->fields as $f) {
+            try valid($g, $f->ty, $s->pos);
+            if (isset($names[$f->name])) { return fail($s->pos, "`$s->name` has two fields named `$f->name`"); }
+            $names[$f->name] = true;
+        }
+        try check_methods($g, $s->name, $s->generics, $s->pos, $s->implements, $s->methods);
+    }
+    foreach ($enums as $e) {
+        try within(&$g, $e->generics, $e->bounds, $e->pos);
+        try check_methods($g, $e->name, $e->generics, $e->pos, $e->implements, $e->methods);
+        array<string, bool> $names = [];
+        foreach ($e->cases as $c) {
+            if (isset($names[$c->name])) { return fail($e->pos, "`$e->name` has two cases named `$c->name`"); }
+            $names[$c->name] = true;
+            foreach ($c->fields as $f) { try valid($g, $f->ty, $e->pos); }
+        }
+        if (count($e->cases) == 0) { return fail($e->pos, "an enum needs at least one case"); }
+    }
+    foreach ($interfaces as $i) {
+        try within(&$g, $i->generics, $i->bounds, $i->pos);
+        // In here `self` is some type.
+        $g->generics[] = "self";
+        foreach ($i->extends as $t) { try valid_bound($g, $t, $i->pos); }
+        foreach ($i->methods as $m) { try signature($g, $m); }
+    }
+    try within(&$g, [], [], 0);
+    $exports = array_filter($funcs, fn($f) => $f->export);
+    $main = $g->funcs[$start] ?? null;
+    if ($main == null) {
+        if (count($exports) == 0) { return fail($g->std_end, "there is no `function main()` to start with"); }
+    } else {
+        if ($main->ret != Ty::Void || count($main->params) > 1 || array_any($main->params, fn($p) => $p->ty != SYSTEM)) {
+            return fail($main->pos, "`main()` takes nothing or a `System`, and returns nothing");
+        }
+        if (count($main->params) > 0) { try need_system(&$g); }
+    }
+    foreach ($exports as $f) {
+        try exported($g, $f, $exports);
+        if (array_any($f->params, fn($p) => $p->ty == SYSTEM)) { try need_system(&$g); }
+    }
+    // All of the program is checked. From the standard library only what is used gets compiled.
+    foreach ($funcs as $f) { if ($f->pos >= $g->std_end && count($f->generics) == 0) { need_func(&$g, $g->function_name($f), $f, null); } }
+    foreach ($structs as $s) {
+        if ($s->pos < $g->std_end || count($s->generics) > 0) { continue; }
+        $t = Ty::Named($s->name, []);
+        reg(&$g, $t);
+        foreach ($s->methods as $m) { need_func(&$g, "m_" . mangle($t) . "\$$m->name", $m, $t); }
+    }
+    foreach ($enums as $e) {
+        if ($e->pos < $g->std_end || count($e->generics) > 0) { continue; }
+        $t = Ty::Named($e->name, []);
+        foreach ($e->methods as $m) { need_func(&$g, "m_" . mangle($t) . "\$$m->name", $m, $t); }
+    }
+    return Result::Ok(true);
+}
+function need_system(Gen &$g): Result<bool, Error> {
+    $f = try $g->find("system", 0);
+    need_func(&$g, "l_system", $f, null);
+    return Result::Ok(true);
+}
+function free_names(Gen $g, array<string> $generics, int $pos): Result<bool, Error> {
+    foreach ($generics as $x) { if ($g->is_type($x)) { return fail($pos, "`$x` is a type already, so choose another name for the type parameter"); } }
+    return Result::Ok(true);
+}
+// Takes the static methods out, and gives the others.
+function lift(string $name, array<string> $generics, array<array<Ty>> $bounds, array<Func> $methods, array<Func> &$fixed): Result<array<Func>, Error> {
+    array<Func> $rest = [];
+    foreach ($methods as $f) {
+        if (!$f->fixed) { $rest[] = $f; continue; }
+        if (count($f->generics) > 0) { return fail($f->pos, "a method cannot have type parameters of its own: write a function"); }
+        $fixed[] = $f with { name: "$name::$f->name", generics: $generics, bounds: $bounds };
+    }
+    $all = $fixed;
+    $m = array_find($rest, fn($m) => array_any($all, fn($f) => $f->name == "$name::$m->name"));
+    if ($m != null) { return fail($m->pos, "`$name` has two methods named `$m->name`"); }
+    return Result::Ok($rest);
+}
+// Goes into a declaration that has these type parameters.
+function within(Gen &$g, array<string> $generics, array<array<Ty>> $bounds, int $pos): Result<bool, Error> {
+    $g->generics = $generics;
+    $g->bounds = [];
+    foreach ($generics as $i => $x) { if ($i < count($bounds)) { $g->bounds[$x] = $bounds[$i]; } }
+    foreach ($bounds as $b) { foreach ($b as $t) { try valid_bound($g, $t, $pos); } }
+    return Result::Ok(true);
+}
+
+// ---- Interfaces ----
+
+struct Todo { Ty $ty; array<string> $path; }
+// Puts what an interface gets from others into it, so that nothing else has to look for that.
+function declare_interfaces(Gen &$g, array<Interface> $all): Result<bool, Error> {
+    array<string, Interface> $raw = [];
+    foreach ($all as $i) { $raw[$i->name] = $i; }
+    foreach ($all as $i) {
+        $whole = $i with { extends: [] };
+        // The interfaces to take from, and the ones that led there.
+        $todo = array_map(fn($t) => new Todo($t, [$i->name]), array_reverse($i->extends));
+        array<string, bool> $names = [];
+        foreach ($i->methods as $m) {
+            if (count($m->generics) > 0) { return fail($m->pos, "a method cannot have type parameters of its own: write a function"); }
+            if ($m->receives != null) { return fail($m->pos, "a method cannot receive messages"); }
+            if (isset($names[$m->name])) { return fail($m->pos, "`$i->name` has two methods named `$m->name`"); }
+            $names[$m->name] = true;
+        }
+        while (count($todo) > 0) {
+            $next = $todo[count($todo) - 1];
+            $todo = array_slice($todo, 0, count($todo) - 1);
+            $t = $next->ty;
+            $n = match ($t) { Named($n, $a) => $n, default => "" };
+            $args = match ($t) { Named($n, $a) => $a, default => [] };
+            if ($n == "") { return fail($i->pos, show($t) . " is not an interface"); }
+            $from = $raw[$n] ?? null;
+            if ($from == null) { continue; } // reported by `valid_bound()`
+            if (in_array($n, $next->path)) { return fail($i->pos, "the interface `$n` extends itself"); }
+            if (count($from->generics) != count($args) || in_array($t, $whole->extends)) {
+                $whole->extends[] = $t;
+                continue;
+            }
+            $m = zip_types($from->generics, $args);
+            foreach ($from->methods as $f) {
+                $f = subst_func($f, $m);
+                $w = array_find($whole->methods, fn($w) => $w->name == $f->name);
+                if ($w == null) { $whole->methods[] = $f; continue; }
+                if (signature_of($w) != signature_of($f)) {
+                    return fail($i->pos, "in `$i->name` this is `" . signature_of($w) . "`, and in `$n` it is `" . signature_of($f) . "`");
+                }
+            }
+            $path = array_merge($next->path, [$from->name]);
+            foreach (array_reverse($from->extends) as $x) { $todo[] = new Todo(subst($x, $m), $path); }
+            $whole->extends[] = $t;
+        }
+        if (isset($g->interfaces[$i->name])) { try twice($i->pos, $i->name); }
+        $g->interfaces[$i->name] = $whole;
+    }
+    return Result::Ok(true);
+}
+// Gives a type the methods with a body of the interfaces that it implements, unless it has its own.
+function inherit(Gen $g, string $name, int $pos, array<Ty> $named, array<Func> $own, Ty $this_): Result<Methods, Error> {
+    array<string, Ty> $me = ["self" => $this_];
+    $out = new Methods([], $own);
+    foreach ($named as $t) {
+        $i = $g->interface_of($t);
+        if ($i == null) { $out->implements[] = $t; continue; } // reported by `valid_bound()`
+        foreach ($i->methods as $f) {
+            if ($f->open) { continue; }
+            $at = -1;
+            foreach ($out->methods as $k => $m) { if ($m->name == $f->name) { $at = $k; break; } }
+            if ($at < 0) {
+                $out->methods[] = subst_func($f, $me);
+            } elseif ($at >= count($own) && $out->methods[$at]->pos != $f->pos && !in_array($t, $out->implements)) {
+                return fail($pos, "`$name` gets a method `$f->name()` from more than one interface, so it needs its own");
+            }
+        }
+        foreach (array_merge([$t], $i->extends) as $x) { if (!in_array($x, $out->implements)) { $out->implements[] = $x; } }
+    }
+    return Result::Ok($out);
+}
+// Checks the methods of a struct or an enum, and that it has what its interfaces ask for.
+function check_methods(Gen $g, string $name, array<string> $generics, int $pos, array<Ty> $implements, array<Func> $methods): Result<bool, Error> {
+    foreach ($implements as $t) { try valid_bound($g, $t, $pos); }
+    array<string, bool> $names = [];
+    foreach ($methods as $m) {
+        if (count($m->generics) > 0) { return fail($m->pos, "a method cannot have type parameters of its own: write a function"); }
+        try signature($g, $m);
+        if ($m->receives != null) { return fail($m->pos, "a method cannot receive messages"); }
+        if (isset($names[$m->name])) { return fail($m->pos, "`$name` has two methods named `$m->name`"); }
+        $names[$m->name] = true;
+    }
+    array<string, Ty> $me = ["self" => whole_type($name, $generics)];
+    foreach ($implements as $t) {
+        $i = $g->interface_of($t);
+        if ($i == null) { continue; }
+        foreach ($i->methods as $f) {
+            $want = signature_of(subst_func($f, $me));
+            $m = array_find($methods, fn($m) => $m->name == $f->name);
+            if ($m == null) { return fail($pos, "`$name` implements `" . show($t) . "`, so it needs `$want`"); }
+            if (signature_of($m) != $want) { return fail($m->pos, "`" . show($t) . "` asks for `$want`, but this is `" . signature_of($m) . "`"); }
+            if ($m->private) { return fail($m->pos, "`$m->name()` is asked for by `" . show($t) . "`, so it cannot be private"); }
+        }
+    }
+    return Result::Ok(true);
+}
+function signature_of(Func $f): string {
+    return "function $f->name(" . implode(", ", array_map(fn($p) => show($p->ty), $f->params)) . ")" . ($f->ret == Ty::Void ? "" : ": " . show($f->ret));
+}
+function valid_bound(Gen $g, Ty $t, int $pos): Result<bool, Error> {
+    match ($t) {
+        Named($n, $a) => {
+            $i = $g->interfaces[$n] ?? null;
+            if ($i == null) {
+                return fail($pos, $g->is_type($n) || in_array($n, $g->generics) ? "`" . show($t) . "` is not an interface" : "there is no interface `$n`");
+            }
+            if (count($a) != count($i->generics)) { return fail($pos, "`$n` takes " . count($i->generics) . " types, not " . count($a)); }
+            foreach ($a as $x) { try valid($g, $x, $pos); }
+            return bounded($g, $i->generics, $i->bounds, $a, $n, $pos);
+        }
+        default => return fail($pos, show($t) . " is not an interface"),
+    }
+}
+// Checks that types have the interfaces that `$what` needs them to have.
+function bounded(Gen $g, array<string> $generics, array<array<Ty>> $bounds, array<Ty> $types, string $what, int $pos): Result<bool, Error> {
+    if (!array_any($bounds, fn($b) => count($b) > 0)) { return Result::Ok(true); }
+    $m = zip_types($generics, $types);
+    for ($i = 0; $i < min(count($generics), min(count($bounds), count($types))); $i++) {
+        foreach ($bounds[$i] as $b) {
+            $b = subst($b, $m);
+            if (!$g->has($types[$i], $b)) {
+                return fail($pos, show($types[$i]) . " does not implement `" . show($b) . "`, which `$what` needs for `" . rtrim($generics[$i], "'") . "`");
+            }
+            try valid_bound($g, $b, $pos);
+        }
+    }
+    return Result::Ok(true);
+}
+function bounded_all(array<array<Ty>> $bounds): bool { return array_all($bounds, fn($b) => count($b) > 0); }
+// What to check of generic code on its own, where the bounds tell all that is known about its types, so that mistakes show
+// before anyone uses it. This is for a copy, and what that writes is thrown away. Code with a type parameter that has no
+// bounds is only checked for the types that it is used with.
+function open_jobs(Gen &$g): array<Job> {
+    array<Job> $jobs = [];
+    foreach ($g->funcs as $k => $f) {
+        if ($f->pos < $g->std_end || count($f->generics) == 0 || !bounded_all($f->bounds)) { continue; }
+        $m = open_types(&$g, $f->generics, $f->bounds, $f->pos);
+        $jobs[] = new Job("check", null, subst_func($f, $m), [], 0);
+    }
+    foreach ($g->structs as $k => $s) {
+        if ($s->pos < $g->std_end || count($s->generics) == 0 || !bounded_all($s->bounds)) { continue; }
+        $m = open_types(&$g, $s->generics, $s->bounds, $s->pos);
+        $t = subst(whole_type($s->name, $s->generics), $m);
+        foreach ($s->methods as $f) { $jobs[] = new Job("check", $t, subst_func($f, $m), [], 0); }
+    }
+    foreach ($g->enums as $k => $s) {
+        if ($s->pos < $g->std_end || count($s->generics) == 0 || !bounded_all($s->bounds)) { continue; }
+        $m = open_types(&$g, $s->generics, $s->bounds, $s->pos);
+        $t = subst(whole_type($s->name, $s->generics), $m);
+        foreach ($s->methods as $f) { $jobs[] = new Job("check", $t, subst_func($f, $m), [], 0); }
+    }
+    foreach ($g->interfaces as $k => $i) {
+        if ($i->pos < $g->std_end || !bounded_all($i->bounds)) { continue; }
+        $m = open_types(&$g, $i->generics, $i->bounds, $i->pos);
+        $t = Ty::Named("$i->name''", []);
+        open_type(&$g, "$i->name''", [subst(whole_type($i->name, $i->generics), $m)], $i->pos);
+        $m["self"] = $t;
+        foreach ($i->methods as $f) { if (!$f->open) { $jobs[] = new Job("check", $t, subst_func($f, $m), [], 0); } }
+    }
+    return $jobs;
+}
+function open_types(Gen &$g, array<string> $generics, array<array<Ty>> $bounds, int $pos): array<string, Ty> {
+    array<string, Ty> $m = [];
+    foreach ($generics as $x) { $m[$x] = Ty::Named("$x''$pos'", []); }
+    foreach ($generics as $i => $x) { if ($i < count($bounds)) { open_type(&$g, "$x''$pos'", subst_all($bounds[$i], $m), $pos); } }
+    return $m;
+}
+// A struct of which only is known what it implements.
+function open_type(Gen &$g, string $name, array<Ty> $bounds, int $pos) {
+    array<string, Ty> $me = ["self" => Ty::Named($name, [])];
+    $s = new Struct($name, [], [], [], false, [], [], false, [], null, $pos);
+    foreach ($bounds as $b) {
+        $i = $g->interface_of($b);
+        if ($i == null) { continue; }
+        $s->implements[] = $b;
+        foreach ($i->extends as $t) { $s->implements[] = $t; }
+        foreach ($i->methods as $f) { $s->methods[] = subst_func($f, $me); }
+    }
+    $g->structs[$name] = $s;
+}
+
+// ---- Types that are written in the program ----
+
+function signature(Gen $g, Func $f): Result<bool, Error> {
+    try free_names($g, $f->generics, $f->pos);
+    array<string, bool> $names = [];
+    foreach ($f->params as $p) {
+        try valid($g, $p->ty, $f->pos);
+        if ($p->name == "this" || isset($names[$p->name])) { return fail($f->pos, "a parameter cannot be named `\$$p->name` here"); }
+        $names[$p->name] = true;
+    }
+    $t = $f->receives;
+    if ($t != null) {
+        try valid($g, $t, $f->pos);
+        try sendable($g, $t, $f->pos);
+    }
+    try valid($g, $f->ret, $f->pos);
+    $c = $f->c;
+    if ($c != null) {
+        foreach ($f->params as $i => $p) { if ($c->params[$i] == CTy::Ptr) { try c_pointer($g, inner($p->ty), $f->pos); } }
+        if ($c->ret == CTy::Ptr) { try c_pointer($g, inner($f->ret), $f->pos); }
+    }
+    return Result::Ok(true);
+}
+function c_pointer(Gen $g, Ty $t, int $pos): Result<bool, Error> {
+    if (!$g->is_handle($t)) { return fail($pos, "`" . show($t) . "` means nothing in C: only a `type` that is declared in `extern` does"); }
+    return Result::Ok(true);
+}
+// Refuses what holds a pointer from C, which belongs to one process.
+function sendable(Gen $g, Ty $t, int $pos): Result<bool, Error> {
+    if (match ($t) { Ref($x) => true, default => false }) {
+        return fail($pos, "a parameter with `&` changes a variable of the caller, which another process cannot do");
+    }
+    array<Ty> $seen = [];
+    $h = find_handle($g, $t, &$seen);
+    if ($h != null) { return fail($pos, "a `" . show($h) . "` is a pointer from C and belongs to one process, so it cannot be sent to another"); }
+    return Result::Ok(true);
+}
+function find_handle(Gen $g, Ty $t, array<Ty> &$seen): ?Ty {
+    match ($t) {
+        Arr($x) => return find_handle($g, $x, &$seen),
+        Opt($x) => return find_handle($g, $x, &$seen),
+        Map($k, $x) => return find_handle($g, $x, &$seen),
+        Named($n, $a) => {
+            if (in_array($t, $seen) || in_array($n, $g->generics)) { return null; }
+            $seen[] = $t;
+            if ($g->is_handle($t)) { return $t; }
+            $s = $g->struct_of($t);
+            if ($s != null) {
+                foreach ($s->fields as $f) { $h = find_handle($g, $f->ty, &$seen); if ($h != null) { return $h; } }
+                return null;
+            }
+            $e = $g->enum_of($t);
+            if ($e == null) { return null; }
+            foreach ($e->cases as $c) { foreach ($c->fields as $f) { $h = find_handle($g, $f->ty, &$seen); if ($h != null) { return $h; } } }
+            return null;
+        }
+        default => return null,
+    }
+}
+function valid(Gen $g, Ty $t, int $pos): Result<bool, Error> {
+    match ($t) {
+        Named($n, $a) => {
+            if ($n == "__Wide") { return valid($g, $a[0], $pos); }
+            array<string> $generics = [];
+            array<array<Ty>> $bounds = [];
+            if (!in_array($n, $g->generics)) {
+                $s = $g->structs[$n] ?? null;
+                $e = $g->enums[$n] ?? null;
+                $i = $g->interfaces[$n] ?? null;
+                if ($s != null) { $generics = $s->generics; $bounds = $s->bounds; }
+                elseif ($e != null) { $generics = $e->generics; $bounds = $e->bounds; }
+                elseif ($i != null) {
+                    $f = array_find($i->methods, fn($f) => array_any($f->params, fn($p) => mentions($p->ty, ["self"])) || mentions($f->ret, ["self"]));
+                    if ($f != null) { return fail($pos, "`$n` uses `self` in `$f->name()`, so the types have to be known here: write `<T: $n>` and `T`"); }
+                    $generics = $i->generics;
+                    $bounds = $i->bounds;
+                }
+                elseif ($n == "self") { return fail($pos, "`self` only has a meaning in a struct or an interface"); }
+                else { return fail($pos, "there is no type `$n`"); }
+            }
+            if (count($a) != count($generics)) { return fail($pos, "`$n` takes " . count($generics) . " types, not " . count($a)); }
+            foreach ($a as $x) { try valid($g, $x, $pos); }
+            return bounded($g, $generics, $bounds, $a, $n, $pos);
+        }
+        Arr($t) => return valid($g, $t, $pos),
+        Opt($t) => return valid($g, $t, $pos),
+        Ty::Pid($t) => return valid($g, $t, $pos),
+        Ref($t) => return valid($g, $t, $pos),
+        Map($k, $v) => {
+            if (!match ($k) { Int => true, Str => true, Named($n, $a) => in_array($n, $g->generics), default => false }) {
+                return fail($pos, "array keys are `int` or `string`, not " . show($k));
+            }
+            return valid($g, $v, $pos);
+        }
+        Fn($p, $r) => {
+            foreach ($p as $x) { try valid($g, $x, $pos); }
+            return valid($g, $r, $pos);
+        }
+        default => return Result::Ok(true),
+    }
+}
+
+// ---- Functions that C can call ----
+
+function plain_in_c(Ty $t): bool { return is_number($t) || $t == Ty::Bool || $t == Ty::Str || $t == Ty::Opt(Ty::Str); }
+function exported(Gen $g, Func $f, array<Func> $exports): Result<bool, Error> {
+    if (count($f->generics) > 0 || $f->receives != null) { return fail($f->pos, "a function for C cannot have type parameters or receive messages"); }
+    foreach ($f->params as $i => $p) {
+        if (!plain_in_c($p->ty) && !($i == 0 && is_system($p->ty))) {
+            return fail($f->pos, "C cannot give `\$$p->name` to this function: numbers, bool, string and ?string are possible, not " . show($p->ty));
+        }
+    }
+    if ($f->ret != Ty::Void && !plain_in_c($f->ret)) {
+        return fail($f->pos, "this function cannot give " . show($f->ret) . " to C: numbers, bool, string and ?string are possible");
+    }
+    $name = last($f->name);
+    // What the runtime calls would be this function instead of the one in the C library.
+    if ($name == "main" || runtime_calls($name) || !is_ascii($name) || array_any($exports, fn($x) => $x->pos != $f->pos && last($x->name) == $name)) {
+        return fail($f->pos, "`$name` cannot be the name of a function for C: it is in use there");
+    }
+    return Result::Ok(true);
+}
+function is_system(Ty $t): bool { return match ($t) { Named($n, $a) => $n == "System", default => false }; }
+function runtime_calls(string $name): bool {
+    $at = strpos(RUNTIME, "$name(");
+    while ($at != null) {
+        if ($at == 0) { return true; }
+        $c = ord(RUNTIME, $at - 1);
+        if ($c > 127 || !in_name($c)) { return true; }
+        $at = strpos(RUNTIME, "$name(", $at + 1);
+    }
+    return false;
+}
+function for_c(Gen $g, Ty $t, bool $ret): string {
+    if ($t == Ty::Str || is_opt($t)) { return $ret ? "char *" : "const char *"; }
+    return $g->c_type($t) . " ";
+}
+// The functions that are marked with `export`, and what a header says about them.
+function write_exports(Gen &$g, string &$header): string {
+    $all = sort_by(array_filter(array_values($g->funcs), fn($f) => $f->export), fn($f) => $f->pos);
+    if (count($all) == 0) { return ""; }
+    $code = "static bool rt_hosted = true;\n";
+    foreach ($all as $f) {
+        $c = $g->function_name($f);
+        $name = last($f->name);
+        $system = count($f->params) > 0 && is_system($f->params[0]->ty);
+        $params = $system ? array_slice($f->params, 1) : $f->params;
+        $list = "";
+        $named = "";
+        $fields = "";
+        $set = "";
+        foreach ($params as $i => $p) {
+            $t = for_c($g, $p->ty, false);
+            $comma = $i > 0 ? ", " : "";
+            $list .= "$comma{$t}a$i";
+            $named .= "$comma$t$p->name";
+            $fields .= "{$t}a$i; ";
+            $set .= ".a$i = a$i, ";
+        }
+        if (count($params) == 0) { $list = "void"; $named = "void"; }
+        $ret = for_c($g, $f->ret, true);
+        $none = $f->ret == Ty::Void;
+        $header .= "$ret$name($named);" . ($g->heap($f->ret) ? "  // free() what it gives" : "") . "\n";
+        $code .= "struct x_$name { char none; $fields" . ($none ? "" : "{$ret}r;") . " };\n";
+        $code .= "static void x_$name\$run(void *a) { struct x_$name *x = a;\n";
+        array<string> $args = [];
+        if ($system) { $code .= "N_System\$ *sys = l_system();\n"; $args[] = "sys"; }
+        foreach ($params as $i => $p) {
+            $get = $p->ty == Ty::Str ? "rt_from_c(p, x->a$i)" : (is_opt($p->ty) ? "x->a$i ? rt_from_c(p, x->a$i) : NULL" : "x->a$i");
+            $code .= $g->c_type($p->ty) . " b$i = $get;\n";
+            $args[] = "b$i";
+        }
+        $code .= ($none ? "" : $g->c_type($f->ret) . " r = ") . "$c(" . implode(", ", $args) . ");\n";
+        if ($f->ret == Ty::Str) { $code .= "x->r = rt_to_c(p, r); rel_string(p, r);\n"; }
+        elseif (is_opt($f->ret)) { $code .= "x->r = r ? rt_to_c(p, r) : NULL; if (r) rel_string(p, r);\n"; }
+        elseif (!$none) { $code .= "x->r = r;\n"; }
+        if ($system) { $code .= "rel_N_System\$(p, sys);\n"; }
+        foreach ($params as $i => $p) { if ($g->heap($p->ty)) { $code .= "rel_" . mangle($p->ty) . "(p, b$i);\n"; } }
+        // Under a name of its own here, since a header of C may have the same.
+        $code .= "}\n__attribute__((visibility(\"default\"))) {$ret}x_$name\$c($list) __asm__(\"$name\");\n{$ret}x_$name\$c($list) { struct x_$name x = { $set}; rt_enter(x_$name\$run, &x, \"$name\"); "
+            . ($none ? "" : "return x.r; ") . "}\n";
+    }
+    return $code;
+}

@@ -1,0 +1,40 @@
+enum Tree<T> { case Leaf; case Node(Tree<T> $l, T $v, Tree<T> $r); }
+struct Pair<A, B> { A $a; B $b; function swap(): Pair<B, A> { return new Pair(a: $this->b, b: $this->a); } }
+function insert<T>(Tree<T> $t, T $v): Tree<T> {
+    return match ($t) {
+        Leaf => Tree::Node(Tree::Leaf, $v, Tree::Leaf),
+        Node($l, $x, $r) => $v < $x ? Tree::Node(insert($l, $v), $x, $r) : Tree::Node($l, $x, insert($r, $v)),
+    };
+}
+function total(Tree<int> $t): int { return match ($t) { Leaf => 0, Node($l, $x, $r) => total($l) + $x + total($r) }; }
+function half(int $n): Result<int, string> {
+    if ($n % 2 != 0) { return Result::Err("$n is odd"); }
+    return Result::Ok(intdiv($n, 2));
+}
+function quarter(int $n): Result<int, string> {
+    $h = try half($n);
+    $q = try half($h);
+    return Result::Ok($q);
+}
+function first_twice(array<int> $a): ?int {
+    $x = try array_first($a);
+    return $x * 2;
+}
+function show(Result<int, string> $r): string { return match ($r) { Ok($v) => "ok $v", Err($e) => "error: $e" }; }
+function main() {
+    Tree<int> $t = Tree::Leaf;
+    foreach ([5, 2, 8, 1] as $v) { $t = insert($t, $v); }
+    echo total($t), "\n";
+    $p = new Pair(a: 1, b: "x");
+    echo $p->swap()->a, $p->swap()->b, "\n";
+    echo show(quarter(12)), "; ", show(quarter(6)), "; ", show(quarter(3)), "\n";
+    echo first_twice([4]) ?? -1, " ", first_twice([]) ?? -1, "\n";
+    echo ["a" => [1, 2]] == ["a" => [1, 2]], " ", [1] == [2], " ", 0xff & 0b1010, " ", 1 << 4 | 1, " ", ~0, "\n";
+    echo str_replace("a", "bb", "banana"), " ", strpos("hello", "l") ?? -1, " ", parse_float("2.5") ?? 0.0, " ", round(2.567, 2), " ", dechex(255), "\n";
+}
+// out: 16
+// out: x1
+// out: ok 3; error: 3 is odd; error: 3 is odd
+// out: 8 -1
+// out: true false 10 17 -1
+// out: bbbnbbnbb 2 2.5 2.57 ff

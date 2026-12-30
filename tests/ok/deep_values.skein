@@ -1,0 +1,73 @@
+// Values that are nested very deep can be freed, whatever they consist of, and on a stack that is already deep.
+struct Cons { int $x; ?Cons $next; }
+enum List { case End; case Cons(int $x, List $next); }
+enum One { case End; case More(One $rest); }
+struct Tree { array<Tree> $kids; string $name; }
+struct Table { array<string, Table> $in; }
+interface Link { function v(): int; }
+struct Last implements Link { int $x; function v(): int { return $this->x; } }
+struct More implements Link { int $x; Link $next; function v(): int { return $this->x; } }
+
+function cons(int $n): ?Cons { ?Cons $l = null; for ($i = 0; $i < $n; $i++) { $l = new Cons($i, $l); } return $l; }
+function structs(int $n) { $l = cons($n); if ($l != null) { echo "structs ", $l->x, "\n"; } }
+function enums(int $n) {
+    List $l = List::End;
+    for ($i = 0; $i < $n; $i++) { $l = List::Cons($i, $l); }
+    echo "enums\n";
+}
+function arrays(int $n) {
+    $t = new Tree([], "leaf");
+    for ($i = 0; $i < $n; $i++) { $t = new Tree([$t, new Tree([], "side $i")], "node $i"); }
+    echo "arrays ", $t->name, "\n";
+}
+function maps(int $n) {
+    $t = new Table([]);
+    for ($i = 0; $i < $n; $i++) { $t = new Table(["a" => $t, "b" => new Table([])]); }
+    echo "maps ", count($t->in), "\n";
+}
+function interfaces(int $n) {
+    Link $l = new Last(0);
+    for ($i = 0; $i < $n; $i++) { $l = new More($i, $l); }
+    echo "interfaces ", $l->v(), "\n";
+}
+function closures(int $n) {
+    fn(): int $f = fn() => 1;
+    for ($i = 0; $i < $n; $i++) { $g = $f; $f = fn() => $i > 0 ? $i : $g(); }
+    echo "closures ", $f(), "\n";
+}
+function shared(int $n) {
+    $a = cons($n);
+    $b = new Cons(1, $a);
+    $c = new Cons(2, $a);
+    $a = null;
+    echo "shared ", $b->x + $c->x, "\n";
+}
+// Frees a list from a function that is at some depth itself.
+function down(int $depth, ?Cons $l): int {
+    if ($depth == 0) { $l = null; return 0; }
+    if ($depth % 1000 == 0) { cons(20000); }
+    return down($depth - 1, cons(2)) + 1;
+}
+
+function all(int $n) {
+    structs($n); enums($n); arrays($n); maps($n); interfaces($n); closures($n); shared($n);
+}
+function quiet(int $n) { for ($i = 0; $i < 3; $i++) { cons($n); } }
+function main() {
+    all(300000);
+    echo down(3000, cons(200000)), "\n";
+    for ($i = 0; $i < 20; $i++) { spawn quiet(50000 + $i); }
+    sleep_ms(300);
+    $l = One::End;
+    for ($i = 0; $i < 1000000; $i++) { $l = One::More($l); }
+    echo "done\n";
+}
+// out: structs 299999
+// out: enums
+// out: arrays node 299999
+// out: maps 2
+// out: interfaces 299999
+// out: closures 299999
+// out: shared 3
+// out: 3000
+// out: done

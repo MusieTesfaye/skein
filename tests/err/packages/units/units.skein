@@ -1,0 +1,4 @@
+namespace Units;
+interface Area { function area(): int; }
+struct Point { private int $x; private int $y; static function at(int $x, int $y = 0): self { return new self($x, $y); } private static function zero(): Point { return self::at(0); } static function start(): self { return Point::zero(); } function sum(): int { [$a, $b] = $this; return $a + $b; } }
+enum Unit implements Area { case Cm; case Box(Point $p); static function all(): array<Unit> { return [self::Cm, Unit::Box(p: Point::start())]; } function area(): int { return match ($this) { Cm => 1, Box($p) => $p->sum() + 1 }; } }

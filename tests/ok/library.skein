@@ -1,0 +1,43 @@
+function name(int $n): string { return "n$n"; }
+struct Op { string $name; fn(int, int): int $run; }
+function compose<A, B, C>(fn(A): B $f, fn(B): C $g): fn(A): C { return fn(A $x) => $g($f($x)); }
+function main() {
+    array<int> $r = [];
+    $x = 12345;
+    for ($i = 0; $i < 5000; $i++) { $x = ($x * 1103515245 + 12345) % 2147483648; $r[] = $x % 1000; }
+    $s = sort($r);
+    $good = count($s) == 5000 && array_sum($s) == array_sum($r);
+    for ($i = 1; $i < 5000; $i++) { if ($s[$i - 1] > $s[$i]) { $good = false; } }
+    echo $good, "\n";
+    // Values that compare as equal stay in their order.
+    $pairs = array_map(fn($i) => [$i % 3, $i], range(0, 40));
+    $sorted = usort($pairs, fn($a, $b) => $a[0] - $b[0]);
+    $good = true;
+    for ($i = 1; $i < count($sorted); $i++) {
+        if ($sorted[$i - 1][0] == $sorted[$i][0] && $sorted[$i - 1][1] > $sorted[$i][1]) { $good = false; }
+    }
+    echo $good, "\n";
+    echo implode(",", array_map(name(...), array_slice([1, 2, 3, 4, 5], 1, 3))), " ", implode(",", array_map(name(...), array_slice([1, 2, 3], -2))), "\n";
+    $g = group_by(["aa", "b", "cc", "d"], fn($s) => strlen($s));
+    echo implode(",", $g[2]), " ", implode(",", $g[1]), " ", count(array_keys($g)), "\n";
+    $ops = [new Op("add", fn($a, $b) => $a + $b), new Op("mul", fn($a, $b) => $a * $b)];
+    foreach ($ops as $op) { echo $op->name, "=", $op->run(6, 7), " "; }
+    echo compose(fn(int $x) => $x + 1, name(...))(4), "\n";
+    echo array_search("c", ["a", "c"]) ?? -1, in_array(3, [1, 2]), array_any([1, 2], fn($x) => $x > 1), array_all([1, 2], fn($x) => $x > 1), "\n";
+    echo "[", trim(" \t a b \n"), "] [", str_pad_left("7", 3, "0"), "] [", str_pad_right("7", 3), "] ", str_ends_with("a.skein", ".skein"), str_starts_with("ab", "abc"), "\n";
+    echo parse_float("x") == null, " ", parse_float("-1e3") ?? 0.0, " ", round(-2.5), " ", ord("A", 0), chr(66), "\n";
+    ?int $n = 5;
+    echo $n == 5, " ", $n == null, " ", ["a" => 1, "b" => 2] == ["b" => 2, "a" => 1], "\n";
+    $d = random_int(1, 6);
+    echo $d >= 1 && $d <= 6, " ", -8 >> 1, " ", 6 ^ 3, "\n";
+}
+// out: true
+// out: true
+// out: n2,n3,n4 n2,n3
+// out: aa,cc b,d 2
+// out: add=13 mul=42 n5
+// out: 1falsetruefalse
+// out: [a b] [007] [7  ] truefalse
+// out: true -1000 -3 65B
+// out: true false true
+// out: true -4 5

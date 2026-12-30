@@ -1,0 +1,8 @@
+function a() { u8 $x = 256; } // error: 256 does not fit in u8
+function b() { int $x = 18446744073709551615; } // error: 18446744073709551615 does not fit in int
+function c() { u8 $a = 1; i8 $b = 1; echo $a +% $b; } // error: `+%` cannot tell where to wrap: these are u8 and i8
+function d() { echo 1.5 +% 2; } // error: `+%` needs whole numbers, found float and int
+function e() { $a = [1]; array<u8> $b = $a; } // error: expected array<u8>, found array<int>
+function f() { u64 $x = 5; echo -$x; } // error: `-` needs a number, found u64
+function g() { echo max("a", 1); } // error: `max()` needs numbers, found string and int
+function main() {}

@@ -1,0 +1,306 @@
+// Checks the types and writes C in one pass. The C compiler then turns that into machine code.
+import "types.skein";
+import "declare.skein";
+import "ctypes.skein";
+import "exprs.skein";
+
+function new_gen(Source $src, array<Unit> $units, bool $muts): Gen {
+    $lines = [0];
+    for ($i = 0; $i < strlen($src->text); $i++) { if (ord($src->text, $i) == 10) { $lines[] = $i + 1; } }
+    return new Gen(
+        is_fast: false, fast: no_fast(), lines: $lines, files: $src->starts, std_end: $src->std_end(), units: $units, muts: $muts, funcs: [], structs: [], plain: [], sizes: [],
+        enums: [], interfaces: [], impls: [], called: [], consts: [], generics: [], bounds: [], jobs: [], asked: [], protos: "", code: "", types: [], seen: [], literals: [], spawned: [],
+        data: "", out: "", outs: [], n: 0, ret: Ty::Void, receives: null, scopes: [], loops: [], known: [], steady: [], rows: [], items: [], chars: [], direct: [], depth: 0, made: [],
+        guard: false, written: [], tasks: false,
+    );
+}
+// A name in quotes, as C has it.
+function quoted(string $s): string {
+    return "\"" . str_replace("\r", "\\r", str_replace("\t", "\\t", str_replace("\n", "\\n", str_replace("\"", "\\\"", str_replace("\\", "\\\\", $s))))) . "\"";
+}
+// Writes a function that has to be there.
+function gen_func(Gen &$g, Job $job): Result<FuncCode, Error> {
+    $f = $job->func;
+    $g->out = "";
+    $g->outs = [];
+    $g->is_fast = false;
+    $g->scopes = [[]];
+    $g->loops = [];
+    $g->known = [];
+    $g->steady = [];
+    $g->rows = [];
+    $g->items = [];
+    $g->chars = [];
+    $g->ret = $f->ret;
+    $g->receives = $f->receives;
+    $g->direct = [];
+    $g->depth = $job->depth;
+    array<string, bool> $changed = [];
+    assigned($f->body, $g->muts, &$changed);
+    foreach ($job->direct as $d) {
+        $n = $f->params[$d->param]->name;
+        if (!isset($changed[$n])) { $g->direct["v_$n"] = $d->id; }
+    }
+    array<CParam> $params = [];
+    $self = $job->this;
+    if ($self != null) {
+        $t = cty(&$g, $self);
+        $params[] = new CParam($t, "v_this");
+        add_local(&$g, new Local("this", "v_this", $self, true));
+    }
+    foreach ($f->params as $p) { $x = add_param(&$g, $p->name, $p->ty, isset($changed[$p->name])); $params[] = $x; }
+    $c = $f->c;
+    $ends = false;
+    if ($c != null) { $ends = call_c(&$g, $f, $c, $job->name); } else { $ends = try gen_block(&$g, $f->body); }
+    if (!$ends) {
+        if ($f->ret != Ty::Void) { return fail($f->pos, "`$f->name()` can reach its end without returning " . show($f->ret)); }
+        leave(&$g, 0);
+    }
+    $ret = $f->ret == Ty::Never ? "void" : cty(&$g, $f->ret);
+    return Result::Ok(new FuncCode($ret, $job->name, $params, $g->out));
+}
+// The functions that find the method that belongs to a value.
+function dispatchers(Gen &$g, string &$protos): string {
+    $code = "";
+    $called = $g->called;
+    foreach (sort(array_keys($called)) as $m) {
+        foreach ($called[$m]->methods as $f) {
+            $ret = $f->ret == Ty::Never ? "void" : cty(&$g, $f->ret);
+            $params = "$m *v";
+            $args = "";
+            foreach ($f->params as $i => $p) {
+                $t = cty(&$g, $p->ty);
+                $params .= ", $t a$i";
+                $args .= ", a$i";
+            }
+            $head = "static $ret d_$m\$$f->name($params)";
+            $protos .= "$head;\n";
+            $code .= "$head {\nswitch (v->tag) {\n";
+            foreach ($g->impls[$m] ?? [] as $i => $t) {
+                $c = need_method(&$g, $t, $f->name);
+                $code .= "case $i: " . ($ret == "void" ? "" : "return ") . "$c(v->u.c_$i.a0$args); break;\n";
+            }
+            $code .= $ret == "void" ? "}\n}\n" : "}\n__builtin_unreachable();\n}\n";
+        }
+    }
+    return $code;
+}
+// Functions that take their arguments from a message, for processes.
+function starters(Gen &$g, string &$protos): string {
+    $code = "";
+    $spawned = $g->spawned;
+    foreach (sort(array_keys($spawned)) as $name) {
+        $f = $spawned[$name];
+        $protos .= "static void s_$name(Proc *p);\n";
+        $code .= "static void s_$name(Proc *p) {\n";
+        $args = "";
+        $drop = "";
+        foreach ($f->params as $i => $p) {
+            $c = cty(&$g, $p->ty);
+            $m = mangle($p->ty);
+            $code .= "$c a$i = dec_$m(p);\n";
+            $drop .= "rel_$m(p, a$i);\n";
+            $args .= ($i > 0 ? ", " : "") . "a$i";
+        }
+        $code .= "rt_done_in(p);\n$name($args);\n$drop}\n";
+    }
+    return $code;
+}
+function compile(Source $src, Program $prog, bool $muts, Links &$links): Result<string, array<Error>> {
+    $g = new_gen($src, $prog->units, $muts);
+    $start = "f_" . in_c($prog->main);
+    match (declare_all(&$g, $prog, $start)) { Ok($x) => {} Err($e) => return Result::Err([$e]), }
+    $plain = $g->structs;
+    $g->plain = $plain;
+    foreach ($plain as $n => $s) {
+        if (count($s->generics) == 0) { $size = $g->flat_size(Ty::Named($n, []), []); $g->sizes[$n] = $size ?? new Size(0, 0); }
+    }
+    $links->main = isset($g->funcs[$start]);
+    $errors = check_open($g);
+    $protos = "";
+    $code = "";
+    while (count($g->jobs) > 0) {
+        $n = count($g->jobs) - 1;
+        $job = $g->jobs[$n];
+        $g->jobs = array_slice($g->jobs, 0, $n);
+        if (count($g->asked) > 20000) {
+            $errors[] = new Error($job->func->pos, "this generic function calls itself with ever new types");
+            break;
+        }
+        match (gen_func(&$g, $job)) {
+            Ok($f) => { $protos .= prototype($f) . ";\n"; $g->written[] = $f; }
+            Err($e) => { $errors[] = $e; }
+        }
+    }
+    if (count($errors) > 0) {
+        array<Error> $out = [];
+        // A generic function has the same one in each version.
+        foreach (sort_by($errors, fn($e) => $e->pos) as $e) { if (count($out) == 0 || $out[count($out) - 1]->pos != $e->pos) { $out[] = $e; } }
+        return Result::Err($out);
+    }
+    $code .= dispatchers(&$g, &$protos);
+    $code .= starters(&$g, &$protos);
+    $header = "";
+    $exports = write_exports(&$g, &$header);
+    $links->header = $header;
+    $alone = $links->main && $exports == "" && count($g->spawned) == 0 && !$g->tasks;
+    $links->alone = $alone;
+    foreach ($g->written as $f) { $code .= function_code($f, $alone); }
+    $main = "";
+    if ($links->main) { $main = count($g->funcs[$start]->params) == 0 ? "$start();" : "N_System\$ *sys = l_system(); $start(sys); rel_N_System\$(p, sys);"; }
+    $types = type_code($g);
+    // A library has no start of its own: see rt_enter.
+    $end = !$links->main ? "" : "static void s_main(Proc *p) { $main
+#ifdef RT_CHECK
+if (p->live) { fprintf(stderr, \"LEAK: main kept %ld bytes\\n\", (long)p->live); _exit(3); }
+#endif
+fflush(stdout); _exit(0); }
+int main(int argc, char **argv) { rt_main(argc, argv, s_main); }
+";
+    $files = implode("", array_map(fn($n) => quoted($n) . ", ", $src->names));
+    return Result::Ok("register Proc *p __asm__(\"r15\");\nconst char *const rt_files[] = { $files };\n$types\n{$g->data}\n$protos\n{$g->protos}\n{$g->code}\n$code\n$exports\n$end");
+}
+// Checks generic code on its own, in a copy.
+function check_open(Gen $g): array<Error> {
+    array<Error> $errors = [];
+    foreach (open_jobs(&$g) as $j) { match (gen_func(&$g, $j)) { Ok($x) => {} Err($e) => { $errors[] = $e; } } }
+    return $errors;
+}
+
+// ---- Functions that are written in C ----
+
+function as_c(CTy $k, bool $ret): string {
+    return match ($k) {
+        Void => "void",
+        Bool => "bool",
+        Int($bits, $sign) => $sign ? "int{$bits}_t" : "uint{$bits}_t",
+        Float($bits) => $bits == 32 ? "float" : "double",
+        Str => $ret ? "char *" : "const char *",
+        Bytes => $ret ? "char *" : "const char *",
+        Ptr => "void *",
+        Fn($i) => "void *",
+    };
+}
+// The body of a function that is written in C. The call is made on the worker's stack, which is large.
+function call_c(Gen &$g, Func $f, InC $c, string $name): bool {
+    $shown = str_replace("\\", "\\\\", $f->name);
+    $fields = "char none; ";
+    put(&$g, "struct $name\$c x;");
+    foreach ($c->params as $i => $k) {
+        $t = $f->params[$i]->ty;
+        $n = $f->params[$i]->name;
+        $fields .= as_c($k, false) . " a$i; ";
+        $v = "v_$n";
+        $opt = is_opt($t);
+        match ($k) {
+            Int($bits, $sign) => {
+                $no = $bits != 64 ? "(" . as_c($k, false) . ")$v != $v" : ($sign ? "" : "$v < 0");
+                if ($no != "") {
+                    $kind = ($sign ? "i" : "u") . $bits;
+                    put(&$g, "if (unlikely($no)) PANIC(p, 1, \"\$$n of the C function `$shown()` is `$kind`, for which this number is too small or too large\");");
+                }
+                put(&$g, "x.a$i = $v;");
+            }
+            Str => {
+                put(&$g, "Str *h$i = " . ($opt ? "!$v ? NULL : " : "") . "rt_for_c(p, $v);");
+                put(&$g, "x.a$i = " . ($opt ? "h$i ? h{$i}->d : NULL" : "h{$i}->d") . ";");
+            }
+            Bytes => { put(&$g, "x.a$i = " . ($opt ? "$v ? {$v}->d : NULL" : "{$v}->d") . ";"); }
+            Ptr => { put(&$g, "x.a$i = " . ($opt ? "$v ? {$v}->h.c : NULL" : "{$v}->h.c") . ";"); }
+            Fn($at) => { call_back(&$g, $t, $c->calls[$at], "$name\$f$at", $i, $v); }
+            default => { put(&$g, "x.a$i = $v;"); }
+        }
+    }
+    $ret = as_c($c->ret, true);
+    $list = "";
+    $args = "";
+    foreach ($c->params as $i => $k) {
+        $comma = $i > 0 ? ", " : "";
+        $list .= $comma . as_c($k, false);
+        $args .= "{$comma}x->a$i";
+    }
+    $void = $c->ret == CTy::Void;
+    if (!$void) { $fields .= "$ret r; "; }
+    if ($c->ret == CTy::Str) { $fields .= "int64_t len; "; }
+    $set = $void ? "" : "x->r = ";
+    $after = $c->ret == CTy::Str ? " if (x->r) x->len = strlen(x->r);" : "";
+    if ($list == "") { $list = "void"; }
+    // Under a name of its own, since the headers of C that the runtime uses may have declared it with other types.
+    $g->protos .= "extern $ret $name\$x($list) __asm__(\"$c->symbol\");\nstruct $name\$c { $fields};\nstatic void $name\$go(void *a) { struct $name\$c *x = a; $set$name\$x($args);$after }\n";
+    put(&$g, "rt_sys(p->w, $name\$go, &x);");
+    foreach ($c->params as $i => $k) { if (match ($k) { Fn($at) => true, default => false }) { put(&$g, "p->w->called = k$i.prev;"); break; } }
+    foreach ($c->params as $i => $k) { if ($k == CTy::Str) { put(&$g, (is_opt($f->params[$i]->ty) ? "if (h$i) " : "") . "rel_string(p, h$i);"); } }
+    if ($void) { return false; }
+    $t = inner($f->ret);
+    $opt = is_opt($f->ret);
+    if (($c->ret == CTy::Str || $c->ret == CTy::Ptr) && !$opt) {
+        put(&$g, "if (unlikely(!x.r)) PANIC(p, 1, \"the C function `$shown()` gave NULL, but it was declared without a `?` in front of what it returns\");");
+    }
+    if ($c->ret == CTy::Int(64, false)) { put(&$g, "if (unlikely(x.r > INT64_MAX)) PANIC(p, 1, \"the C function `$shown()` gave a number that is too large for an int\");"); }
+    $get = "x.r";
+    if ($c->ret == CTy::Str) { $get = "rt_str_of(p, x.r, x.len)"; }
+    if ($c->ret == CTy::Ptr) {
+        $s = $g->struct_of($t);
+        $free = $s != null ? $s->handle ?? "" : "";
+        $get = "(" . $g->c_type($t) . ")rt_handle(p, x.r, " . ($free != "" ? mangle($t) . "\$drop" : "NULL") . ")";
+    }
+    $r = cty(&$g, $f->ret);
+    put(&$g, "$r r = " . ($opt ? "!x.r ? NULL : " : "") . "$get;");
+    leave(&$g, 0);
+    put(&$g, "return r;");
+    return true;
+}
+// A function that C calls, which calls the one in `$v`.
+function call_back(Gen &$g, Ty $t, CCall $call, string $cb, int $k, string $v) {
+    match ($t) {
+        Fn($types, $back) => {
+            $r = as_c($call->ret, true);
+            $void = $call->ret == CTy::Void;
+            $list = "";
+            $run = "";
+            $args = "";
+            $params = "";
+            $own = "";
+            $set = "";
+            $drop = "";
+            foreach ($call->params as $i => $kind) {
+                $x = $types[$i];
+                $c = as_c($kind, false);
+                $list .= ($i > 0 ? ", " : "") . "$c a$i";
+                $get = "x->a$i";
+                if ($kind == CTy::Str) { $get = is_opt($x) ? "x->a$i ? rt_from_c(p, x->a$i) : NULL" : "rt_from_c(p, x->a$i)"; }
+                if ($kind == CTy::Int(64, false)) { $get = "x->a$i; if (unlikely(b$i < 0)) PANIC(p, 1, \"C gave a function a number that is too large for an int\")"; }
+                $run .= $g->c_type($x) . " b$i = $get; ";
+                $args .= ", b$i";
+                $params .= ", " . $g->c_type($x);
+                $own .= "$c a$i; ";
+                $set .= ".a$i = a$i, ";
+                if ($g->heap($x)) { $drop .= " rel_" . mangle($x) . "(p, b$i);"; }
+            }
+            if ($list == "") { $list = "void"; }
+            $b = $g->c_type($back);
+            $code = "(($b (*)(clo *$params))f->vt->call)(f$args);";
+            if ($void) {
+                $run .= $code;
+            } else {
+                $run .= "$b r = $code ";
+                match ($call->ret) {
+                    Int($bits, $sign) => {
+                        if ($bits != 64) { $run .= "if (unlikely(($r)r != r)) PANIC(p, 1, \"a function gave C a number that is too small or too large for its type\"); "; }
+                        elseif (!$sign) { $run .= "if (unlikely(r < 0)) PANIC(p, 1, \"a function gave C a negative number for a `u64`\"); "; }
+                    }
+                    default => {}
+                }
+                $run .= "x->r = r;";
+            }
+            $run .= $drop;
+            $field = $void ? "" : "$r r; ";
+            $give = $void ? "" : " return x.r;";
+            $g->code .= "struct $cb { clo *f; $own$field};\nstatic void $cb\$run(void *a) { struct $cb *x = a; clo *f = x->f; RT_TICK(p); $run }\n"
+                . "static $r $cb\$c($list) { struct $cb x = { rt_called($cb\$run), $set}; rt_call_back($cb\$run, &x);$give }\n";
+            $g->protos .= "static $r $cb\$c($list);\nstatic void $cb\$run(void *a);\n";
+            put(&$g, "struct called k$k = {p->w->called, $cb\$run, $v};\np->w->called = &k$k;\nx.a$k = (void *)$cb\$c;");
+        }
+        default => {}
+    }
+}

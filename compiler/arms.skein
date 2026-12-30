@@ -1,0 +1,177 @@
+// `match` and `receive` in C.
+import "types.skein";
+import "stmts.skein";
+
+// Where the value of an arm goes. Its type comes from the first arm that has one. Without `$on` there is no value.
+struct Dest { bool $on; Val $val; }
+function no_dest(): Dest { return new Dest(false, new Val("", Ty::Void, false)); }
+function value_dest(Gen &$g, ?Ty $want): Dest { return new Dest(true, new Val("t" . new_id(&$g), $want ?? Ty::Void, true)); }
+
+// The value that the arms in `$code` leave in `$d`.
+function arms_value(Gen &$g, Dest $d, bool $ends, string $code, int $pos): Result<Val, Error> {
+    if ($ends) {
+        put(&$g, $code);
+        return Result::Ok(new Val("", Ty::Never, false));
+    }
+    if ($d->val->ty == Ty::Void || $d->val->ty == Ty::Null) { return fail($pos, "this gives no value"); }
+    $t = cty(&$g, $d->val->ty);
+    put(&$g, "$t {$d->val->c};\n$code");
+    return Result::Ok($d->val);
+}
+function gen_body(Gen &$g, Body $b, Dest &$d, int $pos): Result<bool, Error> {
+    match ($b) {
+        Block($b) => {
+            if ($d->on) { return fail($pos, "an arm that gives a value is an expression, not a block"); }
+            return gen_block(&$g, $b);
+        }
+        One($e) => {
+            if (!$d->on) { return gen_stmt(&$g, new Stmt(St::Do($e), $pos)); }
+            $v = try gen_expr(&$g, $e, $d->val->ty == Ty::Void ? null : $d->val->ty);
+            if ($v->ty == Ty::Never) { return Result::Ok(true); }
+            if ($d->val->ty == Ty::Void) { $d->val->ty = wide($v->ty); }
+            try store(&$g, $d->val, $v, $e->pos);
+            return Result::Ok(false);
+        }
+    }
+}
+function match_arms(Gen &$g, Expr $subject, array<Arm> $arms, int $pos, Dest &$d): Result<bool, Error> {
+    $v = try gen_expr(&$g, $subject, null);
+    if (no_type($v->ty)) { return fail($subject->pos, "this gives no value to match"); }
+    array<string, bool> $changed = [];
+    foreach ($arms as $a) { assigned_body($a->body, $g->muts, &$changed); }
+    if (!$v->own && stays($subject, $changed)) {
+        $v->c = tmp(&$g, $v->ty, $v->c);
+    } else {
+        // Owned, because an arm may assign to the variable that it came from.
+        $c = own_val(&$g, $v);
+        $v = val(&$g, $v->ty, $c);
+    }
+    $end = new_id(&$g);
+    $ends = try gen_arms(&$g, $v, $arms, $pos, &$d, $end);
+    put(&$g, "end$end:;");
+    return Result::Ok($ends);
+}
+function receive_arms(Gen &$g, array<Arm> $arms, ?After $after, int $pos, Dest &$d): Result<bool, Error> {
+    $line = $g->line($pos);
+    $ty = $g->receives;
+    if ($ty == null) { return fail($pos, "say what this function receives: `function name() receives Type { ... }`"); }
+    $ms = "0";
+    if ($after != null) {
+        $v = try expr_as(&$g, $after->ms, Ty::Int);
+        $ms = $v->c;
+    }
+    $end = new_id(&$g);
+    $known = $g->known;
+    $ends = true;
+    put(&$g, "if (!rt_receive(p, $line, " . ($after != null ? "true" : "false") . ", $ms)) {");
+    if ($after != null) {
+        $before = scope_in(&$g);
+        $ends = try gen_body(&$g, $after->body, &$d, $pos);
+        scope_out(&$g, $before, $ends);
+        $g->known = $known;
+    }
+    put(&$g, "goto end$end;\n}");
+    if (count($arms) == 0 && $after != null) { return fail($pos, "`receive` needs an arm for a message"); }
+    $c = tmp(&$g, $ty, "dec_" . mangle($ty) . "(p)");
+    put(&$g, "rt_done_in(p);");
+    $rest = try gen_arms(&$g, new Val($c, $ty, $g->heap($ty)), $arms, $pos, &$d, $end);
+    put(&$g, "end$end:;");
+    $g->known = $known;
+    foreach ($arms as $a) { body_handed_out(&$g, $a->body); }
+    if ($after != null) { body_handed_out(&$g, $after->body); }
+    return Result::Ok($ends && $rest);
+}
+struct Bound { string $name; Ty $ty; string $c; }
+// Compares what is matched with a value, unless something before it did.
+function gen_try_value(Gen &$g, string $hit, Val $v, Expr $e, int $pos): Result<bool, Error> {
+    put(&$g, "if (!$hit) {");
+    $items = $g->items;
+    $x = try gen_expr(&$g, $e, null);
+    apart_out(&$g, $items);
+    $c = try equal(&$g, $v, $x, $pos);
+    put(&$g, "$hit = $c;");
+    drop_val(&$g, $x);
+    put(&$g, "}");
+    return Result::Ok(true);
+}
+// Each arm drops `$v` before its body runs, if it is owned here.
+function gen_arms(Gen &$g, Val $v, array<Arm> $arms, int $pos, Dest &$d, int $end): Result<bool, Error> {
+    $known = $g->known;
+    $enum = $g->enum_of($v->ty);
+    array<string> $left = $enum != null ? array_map(fn($c) => $c->name, $enum->cases) : [];
+    $yes = false;
+    $no = false;
+    $all = false;
+    $ends = true;
+    foreach ($arms as $arm) {
+        if ($all) { return fail($arm->pos, "the arms before this one already cover everything"); }
+        // For most arms a single condition is enough.
+        $plain = array_all($arm->pats, fn($p) => match ($p) { Any => true, Bind($t, $n) => true, Case($o, $c, $n, $x) => $enum != null, Value($e) => false });
+        $hit = $plain ? "" : tmp(&$g, Ty::Bool, "false");
+        $if = "";
+        array<Bound> $binds = [];
+        foreach ($arm->pats as $pat) {
+            match ($pat) {
+                Any => { $all = true; if ($plain) { $if .= " || true"; } else { put(&$g, "$hit = true;"); } }
+                Bind($t, $n) => {
+                    if ($t != null) { if ($t != $v->ty) { return fail($arm->pos, "the messages here are of type " . show($v->ty)); } }
+                    $all = true;
+                    if ($plain) { $if .= " || true"; } else { put(&$g, "$hit = true;"); }
+                    $binds[] = new Bound($n, $v->ty, $v->c);
+                }
+                Case($of, $case, $names, $constant) => {
+                    if ($enum == null) {
+                        if (count($names) > 0 || $constant == null) { return fail($arm->pos, show($v->ty) . " is not an enum"); }
+                        try gen_try_value(&$g, $hit, $v, new Expr(Ex::Const($constant), $arm->pos), $arm->pos);
+                        continue;
+                    }
+                    $tag = -1;
+                    foreach ($enum->cases as $i => $c) { if ($c->name == $case) { $tag = $i; break; } }
+                    if ($tag < 0 || ($of != null ? $of != $enum->name : false)) { return fail($arm->pos, "`$enum->name` has no such case"); }
+                    if (!in_array($case, $left)) { return fail($arm->pos, "`$case` is already handled above"); }
+                    $left = array_filter($left, fn($c) => $c != $case);
+                    $fields = $enum->cases[$tag]->fields;
+                    if (count($names) > 0 && count($arm->pats) > 1) { return fail($arm->pos, "an arm for more than one case cannot take values out"); }
+                    if (count($names) != count($fields) && !(count($names) == 0 && count($arm->pats) > 1)) {
+                        return fail($arm->pos, "`$case` holds " . count($fields) . ": (" . names_of($fields) . "). Use `_` for what you do not need");
+                    }
+                    foreach ($names as $i => $n) { if ($n != null) { $binds[] = new Bound($n, $fields[$i]->ty, "$v->c->u.c_$case.a$i"); } }
+                    if ($plain) { $if .= " || $v->c->tag == $tag"; } else { put(&$g, "if ($v->c->tag == $tag) $hit = true;"); }
+                }
+                Value($e) => {
+                    if ($enum != null) { return fail($e->pos, "match an enum with its cases"); }
+                    if ($e->kind == Ex::Bool(true)) { $yes = true; }
+                    if ($e->kind == Ex::Bool(false)) { $no = true; }
+                    try gen_try_value(&$g, $hit, $v, $e, $e->pos);
+                }
+            }
+        }
+        put(&$g, $if == " || true" ? "" : "if (" . ($plain ? substr($if, 4, strlen($if)) : $hit) . ")");
+        array<string, bool> $changed = [];
+        assigned_body($arm->body, $g->muts, &$changed);
+        $items = scope_in(&$g);
+        foreach ($binds as $i => $b) {
+            if ($b->name == "this" || array_any(array_slice($binds, 0, $i), fn($x) => $x->name == $b->name)) { return fail($arm->pos, "`\$$b->name` cannot be used here"); }
+            $x = try loose(&$g, new Val($b->c, $b->ty, false), $arm->pos);
+            $lent = !$v->own && !isset($changed[$b->name]);
+            $c = $lent ? $x->c : own_val(&$g, $x);
+            lend(&$g, declare_var(&$g, $b->name, $x->ty, $c), $lent);
+        }
+        drop_val(&$g, $v);
+        $done = try gen_body(&$g, $arm->body, &$d, $arm->pos);
+        if (!$done) {
+            leave(&$g, count($g->scopes) - 1);
+            put(&$g, "goto end$end;");
+            // Already released, so nothing is left to do at the end of the scope.
+            $g->scopes[count($g->scopes) - 1] = [];
+            $ends = false;
+        }
+        scope_out(&$g, $items, $done);
+        $g->known = $known;
+    }
+    if ($enum != null && count($left) == 0 || $v->ty == Ty::Bool && $yes && $no) { $all = true; }
+    if (!$all) { return fail($pos, count($left) == 0 ? "this needs a `default` arm" : "not handled: " . implode(", ", $left)); }
+    put(&$g, "__builtin_unreachable();");
+    foreach ($arms as $a) { body_handed_out(&$g, $a->body); }
+    return Result::Ok($ends);
+}

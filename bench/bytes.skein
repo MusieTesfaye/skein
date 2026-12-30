@@ -1,0 +1,2 @@
+// Fills 20 MB with bytes and changes each of them 5 times.
+function main() { array<u8> $b = []; for ($i = 0; $i < 20000000; $i++) { $b[] = $i & 255; } for ($r = 0; $r < 5; $r++) { for ($i = 0; $i < count($b); $i++) { $b[$i] = $b[$i] ^ 90; } } echo $b[7], "\n"; }

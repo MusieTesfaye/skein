@@ -1,0 +1,1 @@
+function main() { [, _] = [1, 2]; } // error: there is no variable in here to put something in

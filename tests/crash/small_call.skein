@@ -1,0 +1,1 @@
+function f(i16 $x) {} function main() { $n = 40000; f($n); } // crash: 40000 does not fit in i16

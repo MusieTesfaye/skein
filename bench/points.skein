@@ -1,0 +1,3 @@
+// Makes 3,000,000 structs of two small numbers and adds them up.
+struct P { i32 $x; i32 $y; }
+function main() { array<P> $l = []; for ($i = 0; $i < 3000000; $i++) { $l[] = new P($i, 1); } $n = 0; foreach ($l as $p) { $n += $p->x + $p->y; } echo $n, "\n"; }

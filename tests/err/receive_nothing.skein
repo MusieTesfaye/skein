@@ -1,0 +1,1 @@
+function main() { receive { $x => {} } } // error: say what this function receives

@@ -1,0 +1,1 @@
+function f(): ?int { return 1 + try g(); } function g(): ?int { return 1; } function main() {} // error: so it has to come first

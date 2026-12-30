@@ -1,0 +1,2 @@
+export function list(array<int> $x) {} // error: C cannot give `$x` to this function: numbers, bool, string and ?string are possible, not array<int>
+function main() {}

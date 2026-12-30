@@ -1,0 +1,187 @@
+// The C code for the types that a program uses.
+import "types.skein";
+
+const ARRAY = embed("../src/array.c.in");
+const MAP = embed("../src/map.c.in");
+
+struct Names { string $m; string $n; int $i; }
+// Something for each field: `@M` in the pattern is the name of its type, and `@N` its own.
+function each_field(array<Param> $all, string $pattern): string {
+    $out = "";
+    foreach ($all as $i => $f) { $out .= str_replace("@N", $f->name, str_replace("@M", mangle($f->ty), $pattern)); }
+    return $out;
+}
+// The same for the fields of a case, which have numbers.
+function each_part(array<Param> $all, string $pattern): string {
+    $out = "";
+    foreach ($all as $i => $f) { $out .= str_replace("@N", "$i", str_replace("@M", mangle($f->ty), $pattern)); }
+    return $out;
+}
+function type_code(Gen $g): string {
+    $names = "";
+    $bodies = "";
+    $defs = "";
+    $protos = "";
+    $code = "";
+    foreach ($g->types as $x) {
+        $m = $x->c;
+        $t = $x->ty;
+        $c = $g->c_type($t);
+        if (is_opt($t)) {
+            $e = inner($t);
+            $em = mangle($e);
+            if ($g->heap($e)) {
+                $code .= "
+static inline void ret_$m($c v) { if (v) ret_$em(v); }
+static inline void rel_$m(Proc *p, $c v) { if (v) rel_$em(p, v); }
+static void enc_$m(Proc *p, $c v) { bool h = v; enc_bool(p, h); if (h) enc_$em(p, v); }
+static $c dec_$m(Proc *p) { return dec_bool(p) ? dec_$em(p) : NULL; }
+static bool eq_$m(Proc *p, $c a, $c b) { return a && b ? eq_$em(p, a, b) : a == b; }
+";
+            } else {
+                $names .= "\ntypedef struct { bool has; " . $g->c_type($e) . " v; } $m;";
+                $code .= "
+static inline void ret_$m($c v) {}
+static inline void rel_$m(Proc *p, $c v) {}
+static void enc_$m(Proc *p, $c v) { enc_bool(p, v.has); if (v.has) enc_$em(p, v.v); }
+static $c dec_$m(Proc *p) { $c v = {0}; v.has = dec_bool(p); if (v.has) v.v = dec_$em(p); return v; }
+static bool eq_$m(Proc *p, $c a, $c b) { return a.has && b.has ? eq_$em(p, a.v, b.v) : a.has == b.has; }
+";
+            }
+        } elseif ($g->heap($t)) {
+            $names .= "\ntypedef struct $m $m;";
+        }
+        $protos .= "
+static inline void ret_$m($c v);
+static void rel_$m(Proc *p, $c v);
+static void enc_$m(Proc *p, $c v);
+static $c dec_$m(Proc *p);
+static bool eq_$m(Proc *p, $c a, $c b);
+";
+        match ($t) {
+            Arr($e) => {
+                $code .= str_replace("@E", mangle($e), str_replace("@T", $g->c_type($e), str_replace("@M", $m, str_replace("@PLAIN", $g->heap($e) ? "false" : "true", ARRAY))));
+            }
+            Map($k, $v) => {
+                // Working out the hash of a number again is as quick as reading it.
+                $int = $k == Ty::Int;
+                $text = str_replace("@ENT", $int ? "typedef struct { @KT k; @VT v; } @M_ent;" : "typedef struct { @KT k; @VT v; uint32_t h; } @M_ent;", MAP);
+                $text = str_replace("@SAME", $int ? "" : "e->h == h &&", $text);
+                $text = str_replace("@SET", $int ? "" : ", .h = h", $text);
+                $text = str_replace("@OLD", $int ? "hash_@K(m->e[i].k)" : "m->e[i].h", $text);
+                $text = str_replace("@KT", $g->c_type($k), str_replace("@M", $m, $text));
+                $code .= str_replace("@V", mangle($v), str_replace("@K", mangle($k), str_replace("@VT", $g->c_type($v), $text)));
+            }
+            Named($n, $a) => {
+                $s = $g->struct_of($t);
+                if ($s != null) {
+                    $free = $s->handle;
+                    if ($free != null) {
+                        $defs .= "struct $m { Handle h; };\n";
+                        if ($free != "") { $defs .= "extern void $m\$drop(void *) __asm__(\"$free\");\n"; }
+                        $code .= "
+static inline void ret_$m($m *v) { v->h.rc++; }
+static void rel_$m(Proc *p, $m *v) { if (!--v->h.rc) rt_handle_free(p, &v->h); }
+static void enc_$m(Proc *p, $m *v) { PANIC(p, 1, \"a `" . str_replace("\\", "\\\\", show($t)) . "` is a pointer from C and belongs to one process, so it cannot be sent to another\"); }
+static $m *dec_$m(Proc *p) { __builtin_unreachable(); }
+static bool eq_$m(Proc *p, $m *a, $m *b) { return a->h.c == b->h.c; }
+";
+                        continue;
+                    }
+                    $fields = "";
+                    foreach ($s->fields as $f) { $fields .= $g->c_type($f->ty) . " f_$f->name; "; }
+                    if (!$g->heap($t)) {
+                        // What it holds is declared before it, since such a struct cannot hold itself.
+                        $names .= "\ntypedef struct { $fields} $m;";
+                        $enc = each_field($s->fields, "enc_@M(p, v.f_@N); ");
+                        $dec = each_field($s->fields, "v.f_@N = dec_@M(p); ");
+                        $eq = each_field($s->fields, "eq_@M(p, a.f_@N, b.f_@N) && ");
+                        $code .= "
+static inline void ret_$m($m v) {}
+static void rel_$m(Proc *p, $m v) {}
+static void enc_$m(Proc *p, $m v) { $enc}
+static $m dec_$m(Proc *p) { $m v; {$dec}return v; }
+static bool eq_$m(Proc *p, $m a, $m b) { return {$eq}true; }
+";
+                        continue;
+                    }
+                    $defs .= "struct $m { int64_t rc; $fields};\n";
+                    $rel = each_field($s->fields, "rel_@M(p, v->f_@N); ");
+                    $enc = each_field($s->fields, "enc_@M(p, v->f_@N); ");
+                    $dec = each_field($s->fields, "v->f_@N = dec_@M(p); ");
+                    $ret = each_field($s->fields, "ret_@M(n->f_@N); ");
+                    $eq = each_field($s->fields, "eq_@M(p, a->f_@N, b->f_@N) && ");
+                    $code .= "
+static inline void ret_$m($m *v) { v->rc++; }
+static void rel_$m(Proc *p, $m *v) { if (--v->rc) return; FAR_REL($m, v) {$rel}rt_free(p, v, sizeof *v); }
+static void enc_$m(Proc *p, $m *v) { FAR_ENC($m, v) $enc}
+static $m *dec_$m(Proc *p) { FAR_DEC($m) $m *v = rt_alloc(p, sizeof *v); v->rc = 1; {$dec}return v; }
+static bool eq_$m(Proc *p, $m *a, $m *b) { if (a == b) return true; FAR_EQ($m, a, b) return {$eq}true; }
+static NOINLINE $m *{$m}_copy(Proc *p, $m *v) {
+  $m *n = rt_alloc(p, sizeof *n);
+  *n = *v;
+  n->rc = 1;
+  {$ret}v->rc--;
+  return n;
+}
+";
+                    continue;
+                }
+                $same = "";
+                $union = "";
+                $rel = "";
+                $enc = "";
+                $dec = "";
+                $bare = "";
+                $values = "";
+                foreach ($g->cases_of($t) as $i => $case) {
+                    $n = $case->name;
+                    $f = $case->fields;
+                    if (count($f) == 0) {
+                        $defs .= "static $m {$m}_$n;\n";
+                        $bare .= "if (tag == $i) return &{$m}_$n; ";
+                        $values .= "static $m {$m}_$n = { -1, $i };\n";
+                        continue;
+                    }
+                    $types = "";
+                    foreach ($f as $k => $x) { $types .= $g->c_type($x->ty) . " a$k; "; }
+                    $union .= "struct { $types} c_$n; ";
+                    $rel .= "if (v->tag == $i) { " . each_part($f, "rel_@M(p, v->u.c_$n.a@N); ") . "} ";
+                    $enc .= "if (v->tag == $i) { " . each_part($f, "enc_@M(p, v->u.c_$n.a@N); ") . "} ";
+                    $same .= "if (a->tag == $i) return " . each_part($f, "eq_@M(p, a->u.c_$n.a@N, b->u.c_$n.a@N) && ") . "true; ";
+                    $dec .= "if (tag == $i) { " . each_part($f, "v->u.c_$n.a@N = dec_@M(p); ") . "} ";
+                }
+                $code .= $values;
+                $bodies .= "\nstruct $m { int64_t rc; int64_t tag; union { char none; $union} u; };";
+                $code .= "
+static inline void ret_$m($m *v) { if (v->rc > 0) v->rc++; }
+static void rel_$m(Proc *p, $m *v) { if (v->rc < 0 || --v->rc) return; FAR_REL($m, v) {$rel}rt_free(p, v, sizeof *v); }
+static void enc_$m(Proc *p, $m *v) { FAR_ENC($m, v) enc_int(p, v->tag); $enc}
+static bool eq_$m(Proc *p, $m *a, $m *b) { if (a == b) return true; if (a->tag != b->tag) return false; FAR_EQ($m, a, b) {$same}return true; }
+static $m *dec_$m(Proc *p) {
+  FAR_DEC($m)
+  int64_t tag = dec_int(p);
+  $bare
+  $m *v = rt_alloc(p, sizeof *v);
+  v->rc = 1;
+  v->tag = tag;
+  {$dec}return v;
+}
+";
+            }
+            default => {}
+        }
+    }
+    $release = "case type_clo: rel_clo(p, v); break;\n";
+    $i = 0;
+    foreach ($g->types as $x) {
+        if (is_opt($x->ty) || !$g->heap($x->ty)) { continue; }
+        $m = $x->c;
+        $i++;
+        $defs .= "enum { type_$m = $i };\n_Static_assert(type_$m < 65536, \"too many types\");\n";
+        $release .= "case type_$m: rel_$m(p, v); break;\n";
+    }
+    $code .= "static void rt_rel_any(Proc *p, int type, void *v) {\nswitch (type) {\n$release}\n}\n";
+    // All names of types come first, then the bodies, which only hold pointers and scalars.
+    return substr($names, 1, strlen($names)) . "\n" . substr($bodies, 1, strlen($bodies)) . "\n$defs\n$protos\n$code";
+}

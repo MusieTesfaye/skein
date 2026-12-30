@@ -1,0 +1,6 @@
+function fib(int $n): int { return $n < 2 ? $n : fib($n - 1) + fib($n - 2); }
+function work(Pid<int> $to) { send($to, fib(35)); }
+function main() receives int {
+    for ($i = 0; $i < 16; $i++) { spawn work(self()); }
+    for ($i = 0; $i < 16; $i++) { receive { $n => {} } }
+}

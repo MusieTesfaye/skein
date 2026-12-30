@@ -1,0 +1,8 @@
+namespace Geo\Inner;
+
+use Geo\Point;
+
+// What is inside of `Geo` can use what is private there.
+function deep(): int { return \Geo\scaled(5); }
+function mid(Point $a, Point $b): Point { return new Point(intdiv($a->x + $b->x, 2), intdiv($a->y + $b->y, 2)); }
+struct Box { Point $p; }

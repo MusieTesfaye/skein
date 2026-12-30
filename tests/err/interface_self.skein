@@ -1,0 +1,3 @@
+interface Ordered { function before(self $o): bool; }
+function list(array<Ordered> $l) {} // error: write `<T: Ordered>` and `T`
+function main() {}

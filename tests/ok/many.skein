@@ -1,0 +1,47 @@
+// Many processes on all cores, messages of every kind, timers and monitors at once.
+enum Msg { case Data(array<string, array<int>> $d, ?string $s, Msg $inner); case Small(int $n); case Gone; case Ping; }
+
+function relay(Pid<Msg> $next) receives Msg {
+    receive { $m => send($next, $m) }
+}
+function sleeper(int $ms, Pid<Msg> $to) {
+    sleep_ms($ms);
+    send($to, Msg::Small(1));
+}
+function victim(int $n) { $a = [1]; echo $a[$n]; }
+function busy(int $n, Pid<Msg> $to) {
+    $x = 0;
+    for ($i = 0; $i < $n; $i++) { $x = ($x * 31 + $i) % 1000003; }
+    send($to, Msg::Small($x > 0 ? 1 : 0));
+}
+
+function main() receives Msg {
+    $pid = self();
+    for ($i = 0; $i < 20000; $i++) { $pid = spawn relay($pid); }
+    send($pid, Msg::Data(["a" => [1, 2], "b" => []], "text", Msg::Small(3)));
+    receive {
+        Data($d, $s, $inner) => { echo count($d["a"]), count($d["b"]), $s ?? "", match ($inner) { Small($n) => $n, default => 0 }, "\n"; } // out: 20text3
+        default => panic("wrong message"),
+    }
+
+    for ($i = 0; $i < 3000; $i++) { spawn sleeper($i % 50, self()); }
+    for ($i = 0; $i < 200; $i++) { spawn busy(20000, self()); }
+    $sum = 0;
+    for ($i = 0; $i < 3200; $i++) {
+        $sum += receive { Small($n) => $n, default => 0, after 20000 => panic("lost a message") };
+    }
+    echo $sum, "\n"; // out: 3200
+
+    for ($i = 0; $i < 2000; $i++) { monitor(spawn relay(self()), Msg::Gone); }
+    $none = receive { default => 1, after 20 => 2 };
+    echo $none, "\n"; // out: 2
+
+    $dead = spawn sleeper(0, self());
+    receive { default => {} }
+    sleep_ms(20);
+    monitor($dead, Msg::Gone);
+    send(spawn relay(self()), Msg::Ping);
+    $seen = 0;
+    for ($i = 0; $i < 2; $i++) { receive { Gone => { $seen += 1; } Ping => { $seen += 10; } default => {} } }
+    echo $seen, "\n"; // out: 11
+}

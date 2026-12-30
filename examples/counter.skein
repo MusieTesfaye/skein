@@ -1,0 +1,30 @@
+// A process that keeps a number. Only messages can reach it.
+enum Msg {
+    case Add(int $by);
+    case Get(Pid<int> $from);
+    case Stop;
+}
+
+function counter(int $n) receives Msg {
+    while (true) {
+        receive {
+            Add($by)   => { $n += $by; }
+            Get($from) => { send($from, $n); }
+            Stop       => return,
+        }
+    }
+}
+
+function main() receives int {
+    $pid = spawn counter(0);
+    for ($i = 1; $i <= 100; $i++) {
+        send($pid, Msg::Add($i));
+    }
+    send($pid, Msg::Get(self()));
+
+    receive {
+        $n => echo "Count: $n\n",
+        after 1000 => echo "timed out\n",
+    }
+    send($pid, Msg::Stop);
+}

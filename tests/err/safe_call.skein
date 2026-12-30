@@ -1,0 +1,5 @@
+struct P { int $x; ?P $n; static function make(): self { return new self(1, null); } function go(int $a, int $b = 2): int { return $a; } }
+function a(P $p) { echo $p?->x ?? 1; } // error: P is never null here, so write `->`
+function b(P $p) { echo $p->n?->x; } // error: this can be null (?int): give a default with `??`
+function c(P $p) { $p->n?->x = 3; } // error: this cannot be assigned to
+function main() {}

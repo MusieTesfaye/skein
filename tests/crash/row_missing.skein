@@ -1,0 +1,1 @@
+function f(array<array<int>> $a, int $i): int { $n = 0; for ($k = 0; $k < 3; $k++) { $n += $a[$i][$k]; } return $n; } function main() { echo f([[1, 2]], -1); } // crash: index -1 is outside an array of 1

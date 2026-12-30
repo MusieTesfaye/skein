@@ -1,0 +1,2 @@
+extern "nope.c" { } // error: cannot read nope.c
+function main() {}

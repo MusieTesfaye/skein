@@ -1,0 +1,1 @@
+function f(int &$a, int &$b) { $a = $b; } function main() { $x = 1; f(&$x, &$x); } // error: can only be changed by one parameter at a time
